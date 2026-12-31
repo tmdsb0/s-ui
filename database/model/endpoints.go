@@ -55,6 +55,14 @@ func (o Endpoint) MarshalJSON() ([]byte, error) {
 	switch o.Type {
 	case "warp":
 		combined["type"] = "wireguard"
+	case "warp-free":
+		// The free-node WARP endpoint of the extended core, whose sing-box
+		// type is also "warp". It is stored under its own panel type so it
+		// is not mistaken for the legacy panel-managed WARP endpoint above
+		// (a wireguard endpoint whose registration the panel does itself,
+		// see service/warp.go): the two have unrelated options, and
+		// EndpointService.Save keys its registration behaviour off "warp".
+		combined["type"] = "warp"
 	default:
 		combined["type"] = o.Type
 	}

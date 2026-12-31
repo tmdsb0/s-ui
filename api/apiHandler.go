@@ -4,6 +4,7 @@ import (
 	"net/http"
 
 	"github.com/alireza0/s-ui/middleware"
+	"github.com/alireza0/s-ui/service"
 	"github.com/alireza0/s-ui/util/common"
 
 	"github.com/gin-gonic/gin"
@@ -77,6 +78,16 @@ func (a *APIHandler) postHandler(c *gin.Context) {
 		a.ApiService.Upgrade(c)
 	case "getCertPing":
 		a.ApiService.GetCertPing(c)
+	case "registerWarp":
+		a.registerWarp(c)
+	case "setFreeNodeMode":
+		a.setFreeNodeMode(c)
+	case "testFreeNode":
+		// POST, not GET like checkOutbound: it makes the server dial out
+		// through the free node, so it gets the same SameOrigin treatment
+		// as every other state-changing action instead of needing the
+		// FromOwnPage exception checkOutbound carries.
+		a.testFreeNode(c)
 	default:
 		jsonMsg(c, "failed", common.NewError("unknown action: ", action))
 	}
@@ -122,6 +133,8 @@ func (a *APIHandler) getHandler(c *gin.Context) {
 		a.ApiService.GetTokens(c)
 	case "singbox-config":
 		a.ApiService.GetSingboxConfig(c)
+	case "getFreeNode":
+		a.getFreeNode(c)
 	case "checkOutbound":
 		// SameOrigin passes this because it is a GET, yet it is no read: the
 		// server connects to the address given in the query. Unchecked, any
@@ -135,4 +148,38 @@ func (a *APIHandler) getHandler(c *gin.Context) {
 	default:
 		jsonMsg(c, "failed", common.NewError("unknown action: ", action))
 	}
+}
+
+// The free-node actions are session-authenticated like every other action
+// here (only login/logout are exempt, in initRouter). The service is
+// stateless -- its state is the database rows, the profile store and the
+// running core -- so it is constructed per call rather than embedded in
+// ApiService.
+
+func (a *APIHandler) getFreeNode(c *gin.Context) {
+	status, err := (&service.FreeNodeService{}).GetFreeNodeStatus()
+	jsonObj(c, status, err)
+}
+
+// registerWarp re-registers the free node's Cloudflare account. It blocks
+// until the fresh profile is saved or the wait times out, and returns the
+// status either way; the error says which.
+func (a *APIHandler) registerWarp(c *gin.Context) {
+	status, err := (&service.FreeNodeService{}).RegisterWarp()
+	jsonObj(c, status, err)
+}
+
+func (a *APIHandler) setFreeNodeMode(c *gin.Context) {
+	mode, err := service.ParseFreeNodeMode(c.PostForm("mode"))
+	if err != nil {
+		jsonObj(c, nil, err)
+		return
+	}
+	status, err := (&service.FreeNodeService{}).SetFreeNodeMode(mode)
+	jsonObj(c, status, err)
+}
+
+func (a *APIHandler) testFreeNode(c *gin.Context) {
+	test, err := (&service.FreeNodeService{}).TestFreeNode()
+	jsonObj(c, test, err)
 }

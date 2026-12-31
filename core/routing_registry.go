@@ -44,11 +44,22 @@ func (r *routingRegistry) Get(serviceType any) any {
 	if own {
 		return part
 	}
+	if serviceType == any(common.DefaultValue[*adapter.CacheFile]()) {
+		// The box always carries a cache file now (see NewBox). When it is
+		// the panel's own rule-set memory, this generation's fork answers
+		// instead, so a discarded generation's rule-set downloads go with
+		// it; the fork shares the profile store, so WARP/MASQUE/subscription
+		// answers are the same either way. A real cache file (or its profile
+		// wrapper) is the box's and answers for every generation.
+		if found := r.box.Get(serviceType); found != nil {
+			if _, own := found.(*ruleSetMemory); !own {
+				return found
+			}
+		}
+		return r.ruleSets
+	}
 	if found := r.box.Get(serviceType); found != nil {
 		return found
-	}
-	if serviceType == any(common.DefaultValue[*adapter.CacheFile]()) {
-		return r.ruleSets
 	}
 	return nil
 }
@@ -64,17 +75,27 @@ func (r *routingRegistry) Clone() service.Registry {
 // Without it every reload, a mere reorder of the rules included, downloads all
 // of them again, and is refused while one of their hosts does not answer.
 //
-// It answers for nothing else a cache file can store: a generation asks first
-// whether that is wanted, and is told no.
+// It answers for nothing else a cache file can store -- fake-IP, RDRC, DNS
+// cache, clash mode: a generation asks first whether that is wanted, and is
+// told no. The one exception is the extended core's WARP/MASQUE profiles and
+// provider subscriptions, which it persists through the panel profile store
+// (profile_store.go): the box registers this type as its CacheFile when the
+// config enables no cache file, because the warp endpoint and masque
+// outbound read the cache file from the box context, and with none they
+// register a fresh Cloudflare account on every start.
 type ruleSetMemory struct {
-	access sync.Mutex
-	sets   map[string]*adapter.SavedBinary
+	access   sync.Mutex
+	sets     map[string]*adapter.SavedBinary
+	profiles *profileStore
 }
 
 var _ adapter.CacheFile = (*ruleSetMemory)(nil)
 
 func newRuleSetMemory() *ruleSetMemory {
-	return &ruleSetMemory{sets: make(map[string]*adapter.SavedBinary)}
+	return &ruleSetMemory{
+		sets:     make(map[string]*adapter.SavedBinary),
+		profiles: defaultProfileStore(),
+	}
 }
 
 func (m *ruleSetMemory) LoadRuleSet(tag string) *adapter.SavedBinary {
@@ -99,12 +120,15 @@ func (m *ruleSetMemory) SaveRuleSet(tag string, set *adapter.SavedBinary) error 
 
 // fork gives the memory of the next generation: what this one remembers, to go
 // on from. The two are apart from then on, so a generation that is discarded
-// has changed nothing.
+// has changed nothing. The profile store is shared, not forked: profiles are
+// registrations already made with Cloudflare and persisted to disk, and a
+// discarded generation must not resurrect the profile it replaced.
 func (m *ruleSetMemory) fork(tags map[string]bool) *ruleSetMemory {
 	next := newRuleSetMemory()
 	if m == nil {
 		return next
 	}
+	next.profiles = m.profiles
 	m.access.Lock()
 	defer m.access.Unlock()
 	for tag, saved := range m.sets {
@@ -155,18 +179,32 @@ func (m *ruleSetMemory) StoreSelected(string, string) error  { return nil }
 func (m *ruleSetMemory) LoadGroupExpand(string) (bool, bool) { return false, false }
 func (m *ruleSetMemory) StoreGroupExpand(string, bool) error { return nil }
 
-// Extended-core CacheFile additions. Spike stubs: WARP/MASQUE profiles and
-// subscriptions are not persisted through the cache file yet, so the core
-// re-registers (or uses the profile embedded in the panel config) on start.
-// Real persistence is required before shipping the free-node features.
-func (m *ruleSetMemory) StoreWARPConfig() bool                             { return false }
-func (m *ruleSetMemory) LoadWARPConfig(string) *adapter.SavedBinary        { return nil }
-func (m *ruleSetMemory) SaveWARPConfig(string, *adapter.SavedBinary) error { return nil }
-func (m *ruleSetMemory) StoreMASQUEConfig() bool                           { return false }
-func (m *ruleSetMemory) LoadMASQUEConfig(string) *adapter.SavedBinary      { return nil }
-func (m *ruleSetMemory) SaveMASQUEConfig(string, *adapter.SavedBinary) error {
-	return nil
+// Extended-core CacheFile additions, persisted through the profile store.
+// Store* is the gate the warp/masque/provider callers check before loading
+// or saving; it is always on here, because a profile that is not persisted
+// is a fresh Cloudflare registration on the next start. Load returns nil
+// when nothing is saved for the tag, Save overwrites. See profile_store.go
+// for the caller semantics.
+func (m *ruleSetMemory) StoreWARPConfig() bool   { return m.profiles != nil }
+func (m *ruleSetMemory) StoreMASQUEConfig() bool { return m.profiles != nil }
+func (m *ruleSetMemory) StoreSubscriptions() bool {
+	return m.profiles != nil
 }
-func (m *ruleSetMemory) StoreSubscriptions() bool                            { return false }
-func (m *ruleSetMemory) LoadSubscription(string) *adapter.SavedBinary        { return nil }
-func (m *ruleSetMemory) SaveSubscription(string, *adapter.SavedBinary) error { return nil }
+func (m *ruleSetMemory) LoadWARPConfig(tag string) *adapter.SavedBinary {
+	return m.profiles.load(ProfileWARP, tag)
+}
+func (m *ruleSetMemory) SaveWARPConfig(tag string, set *adapter.SavedBinary) error {
+	return m.profiles.save(ProfileWARP, tag, set)
+}
+func (m *ruleSetMemory) LoadMASQUEConfig(tag string) *adapter.SavedBinary {
+	return m.profiles.load(ProfileMASQUE, tag)
+}
+func (m *ruleSetMemory) SaveMASQUEConfig(tag string, set *adapter.SavedBinary) error {
+	return m.profiles.save(ProfileMASQUE, tag, set)
+}
+func (m *ruleSetMemory) LoadSubscription(tag string) *adapter.SavedBinary {
+	return m.profiles.load(ProfileSubscription, tag)
+}
+func (m *ruleSetMemory) SaveSubscription(tag string, sub *adapter.SavedBinary) error {
+	return m.profiles.save(ProfileSubscription, tag, sub)
+}

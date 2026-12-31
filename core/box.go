@@ -444,8 +444,22 @@ func NewBox(options Options) (*Box, error) {
 	}
 	if needCacheFile {
 		cacheFile := cachefile.New(ctx, logFactory.NewLogger("cache-file"), common.PtrValueOrDefault(experimentalOptions.CacheFile))
-		service.MustRegister[adapter.CacheFile](ctx, cacheFile)
-		internalServices = append(internalServices, cacheFile)
+		// Wrapped so WARP/MASQUE profiles and subscriptions persist through
+		// the panel profile store whatever the cache file's store_* flags
+		// say; see profile_store.go. The lifecycle is the wrapped file's.
+		wrapped := &profileCacheFile{CacheFile: cacheFile, profiles: defaultProfileStore()}
+		service.MustRegister[adapter.CacheFile](ctx, wrapped)
+		internalServices = append(internalServices, wrapped)
+	} else {
+		// No cache file in the config, which is the panel default. The warp
+		// endpoint, masque outbound and remote providers read the cache
+		// file from this box context on start; with none registered they
+		// register a fresh Cloudflare account (or refetch the subscription)
+		// on every start. The rule-set memory answers for them and
+		// persists profiles to disk, while still refusing fake-IP, RDRC
+		// and DNS caching. Routing generations fork their own copy; see
+		// routing_registry.go.
+		service.MustRegister[adapter.CacheFile](ctx, newRuleSetMemory())
 	}
 	if needClashAPI {
 		clashServer, err := experimental.NewClashServer(ctx, logFactory.(log.ObservableFactory), common.PtrValueOrDefault(experimentalOptions.ClashAPI))
