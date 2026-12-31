@@ -37,10 +37,19 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - name: Checkout repository (with frontend submodule)
+      - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          submodules: recursive
+          persist-credentials: false
+
+      # Frontend lives in its own repo; check out its dev branch directly
+      # instead of the submodule gitlink, which lags behind during MVP work.
+      - name: Checkout frontend (dev branch)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: tmdsb0/s-ui-frontend
+          ref: dev/free-node-exit
+          path: frontend
           persist-credentials: false
 
       - name: Setup Node.js
