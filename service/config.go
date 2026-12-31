@@ -117,6 +117,9 @@ func (s *ConfigService) buildConfig(db *gorm.DB, routing *storedRouting, maxUser
 	if err = routing.lists.apply(&singboxConfig); err != nil {
 		return nil, err
 	}
+	if err = applyInboundExitRules(db, &singboxConfig); err != nil {
+		return nil, err
+	}
 	if err = ensureDefaultHTTPClient(&singboxConfig); err != nil {
 		return nil, err
 	}
@@ -575,7 +578,16 @@ func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initU
 		err = s.TlsService.Save(tx, act, data, hostname)
 		objs = append(objs, "clients", "inbounds")
 	case "inbounds":
-		err = s.InboundService.Save(tx, act, data, initUsers, hostname)
+		// The exit pin is keyed by tag, so the tag before the save is read
+		// first and the pin kept in step in the same transaction: a rename
+		// carries it, a deletion drops it (service/inbound_exit.go).
+		var oldInboundTag string
+		if oldInboundTag, err = inboundTagBeforeSave(tx, act, data); err == nil {
+			err = s.InboundService.Save(tx, act, data, initUsers, hostname)
+		}
+		if err == nil {
+			err = syncInboundExitAfterSave(tx, act, oldInboundTag, data)
+		}
 		objs = append(objs, "clients")
 	case "outbounds":
 		var use tagUse
