@@ -63,6 +63,7 @@ type Box struct {
 	sessionTracker    *SessionTracker
 	ntpService        *ntp.Service
 	scope             *adapter.Scope
+	cancel            context.CancelFunc
 }
 
 type Options struct {
@@ -132,6 +133,14 @@ func NewBox(options Options) (*Box, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	// The box owns a cancellable copy of the context everything in it is
+	// created with. Component scopes cancel only their own child context,
+	// and some components (the extended core's masque outbound) keep the
+	// creation context for their background loops: without cancelling it
+	// here, a stopped box's masque tunnel reads its closed TUN device in
+	// a hot loop forever, spamming "failed to read from TUN device: file
+	// already closed" after every core restart.
+	ctx, cancel := context.WithCancel(ctx)
 	ctx = service.ContextWithDefaultRegistry(ctx)
 
 	endpointRegistry := service.FromContext[adapter.EndpointRegistry](ctx)
@@ -544,6 +553,7 @@ func NewBox(options Options) (*Box, error) {
 		sessionTracker:      sessionTracker,
 		ntpService:          ntpService,
 		scope:               adapter.NewScope(ctx, logFactory.Logger()),
+		cancel:              cancel,
 	}, nil
 }
 
@@ -734,6 +744,9 @@ func (s *Box) finishStart() error {
 }
 
 func (s *Box) Close() error {
+	if s.cancel != nil {
+		s.cancel()
+	}
 	err := s.scope.Close()
 	// Inbounds removed while the core ran are no longer in the scope, but
 	// may still serve connections they had accepted.

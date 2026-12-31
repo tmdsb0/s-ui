@@ -507,7 +507,7 @@ func (s *FreeNodeService) TestFreeNode() (*FreeNodeTest, error) {
 		return nil, common.NewError("no free node configured; register or set a mode first")
 	}
 	test := &FreeNodeTest{TestedAt: time.Now()}
-	delay := s.CheckOutbound(FreeNodeTag, "")
+	delay := s.CheckOutboundDelay(FreeNodeTag, "")
 	if corePtr == nil {
 		test.Error = "core not running"
 	} else {

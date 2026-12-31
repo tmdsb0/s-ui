@@ -128,6 +128,51 @@ func routeReferences(tx *gorm.DB, tag string) (use tagUse, err error) {
 		use.routing = use.routing || options.Detour == tag
 		use.held = use.held || options.Endpoint == tag
 	}
+	// Stored endpoints and outbounds can hold the tag too: an endpoint's
+	// detour (the VPN Gate openvpn-client endpoints detour through
+	// warp-free) and a group's member list (urltest/selector outbounds)
+	// are resolved once when the holder is built, so swapping the named
+	// object hot leaves the holder dialling the closed one. That needs a
+	// core restart, like the box references above.
+	for _, table := range []any{model.Endpoint{}, model.Outbound{}} {
+		var rows []struct {
+			Tag     string
+			Options json.RawMessage
+		}
+		if err = tx.Model(table).Select("tag", "options").Scan(&rows).Error; err != nil {
+			return use, err
+		}
+		for _, row := range rows {
+			if row.Tag == tag {
+				continue
+			}
+			var options struct {
+				Detour    string   `json:"detour"`
+				Outbounds []string `json:"outbounds"`
+			}
+			if json.Unmarshal(row.Options, &options) != nil {
+				continue
+			}
+			if options.Detour == tag || slices.Contains(options.Outbounds, tag) {
+				use.refs = append(use.refs, "object ["+row.Tag+"]")
+				use.box = true
+				use.held = true
+			}
+		}
+	}
+	// A masque outbound's tunnel loop keeps the box context, not its
+	// component scope's: closing it hot (edit/delete inside a running
+	// box) leaves it reading its closed TUN device in a hot loop. Any
+	// edit of one therefore restarts the core, whose box context the
+	// panel now cancels on close.
+	var editedType string
+	if err = tx.Model(model.Outbound{}).Select("type").Where("tag = ?", tag).Find(&editedType).Error; err != nil {
+		return use, err
+	}
+	if editedType == "masque" {
+		use.box = true
+		use.held = true
+	}
 	return use, nil
 }
 

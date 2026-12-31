@@ -374,8 +374,14 @@ func TestVpnGateEndpointAndGroup(t *testing.T) {
 	if certificate, _ := tlsOptions["certificate"].(string); !strings.Contains(certificate, "BEGIN CERTIFICATE") {
 		t.Fatalf("tls.certificate = %v", tlsOptions["certificate"])
 	}
-	if _, present := options["username"]; present {
-		t.Fatal("username set although auth-user-pass is commented out")
+	// The public vpn/vpn credentials are always sent: many volunteer
+	// servers require them although the published config comments
+	// auth-user-pass out.
+	if options["username"] != "vpn" || options["password"] != "vpn" {
+		t.Fatalf("credentials = %v/%v", options["username"], options["password"])
+	}
+	if options["mtu"] != float64(1400) || options["mss_fix"] != float64(1360) {
+		t.Fatalf("mtu/mss_fix = %v/%v", options["mtu"], options["mss_fix"])
 	}
 
 	// With auth-user-pass enabled the public vpn/vpn credentials are set.

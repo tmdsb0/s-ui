@@ -13,6 +13,12 @@ type CheckOutboundResult struct {
 	OK    bool
 	Delay uint16
 	Error string
+	// IP is the exit address seen through this tag, filled by
+	// ConfigService.CheckOutbound after a successful delay test so list
+	// pages can show where traffic actually leaves from. IPError carries
+	// why it is empty when the delay test itself succeeded.
+	IP      string
+	IPError string
 }
 
 // CheckOutbound measures an outbound against a test URL.

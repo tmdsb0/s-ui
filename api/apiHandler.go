@@ -94,6 +94,8 @@ func (a *APIHandler) postHandler(c *gin.Context) {
 	case "testVpnGate":
 		// POST for the same reason as testFreeNode: it dials out.
 		a.testVpnGate(c)
+	case "testVpnGateNodes":
+		a.testVpnGateNodes(c)
 	case "testFreeNode":
 		// POST, not GET like checkOutbound: it makes the server dial out
 		// through the free node, so it gets the same SameOrigin treatment
@@ -273,6 +275,11 @@ func (a *APIHandler) setVpnGateConfig(c *gin.Context) {
 func (a *APIHandler) testVpnGate(c *gin.Context) {
 	test, err := (&service.VpnGateService{}).TestVpnGate()
 	jsonObj(c, test, err)
+}
+
+func (a *APIHandler) testVpnGateNodes(c *gin.Context) {
+	results, err := (&service.VpnGateService{}).TestVpnGateNodes()
+	jsonObj(c, results, err)
 }
 
 func (a *APIHandler) testFreeNode(c *gin.Context) {

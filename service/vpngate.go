@@ -697,6 +697,16 @@ type vpnGateOpenVPN struct {
 	// (#auth-user-pass), and a commented directive must not enable
 	// credentials the server never asked for.
 	AuthUserPass bool
+	// RemoteCertTLS is the remote-cert-tls value ("server"/"client").
+	RemoteCertTLS string
+	// VerifyX509Name / VerifyX509NameType from verify-x509-name.
+	VerifyX509Name     string
+	VerifyX509NameType string
+	// Compression from comp-lzo / compress directives.
+	Compression string
+	// MTU from tun-mtu, MSSFix from mssfix; 0 when absent.
+	MTU    int
+	MSSFix int
 }
 
 func normalizeVpnGateNetwork(proto string) (string, bool) {
@@ -827,6 +837,40 @@ func parseVpnGateOpenVPN(config string) (*vpnGateOpenVPN, error) {
 			if len(args) > 0 {
 				parsed.ControlWrapDirection = vpnGateKeyDirection(args[0])
 			}
+		case "remote-cert-tls":
+			if len(args) > 0 {
+				parsed.RemoteCertTLS = strings.ToLower(args[0])
+			}
+		case "verify-x509-name":
+			if len(args) > 0 {
+				parsed.VerifyX509Name = args[0]
+			}
+			if len(args) > 1 {
+				parsed.VerifyX509NameType = strings.ToLower(args[1])
+			}
+		case "comp-lzo":
+			// Legacy spelling: bare comp-lzo means yes.
+			parsed.Compression = "yes"
+			if len(args) > 0 {
+				parsed.Compression = strings.ToLower(args[0])
+			}
+		case "compress":
+			parsed.Compression = "stub"
+			if len(args) > 0 {
+				parsed.Compression = strings.ToLower(args[0])
+			}
+		case "tun-mtu":
+			if len(args) > 0 {
+				if mtu, err := strconv.Atoi(args[0]); err == nil {
+					parsed.MTU = mtu
+				}
+			}
+		case "mssfix":
+			if len(args) > 0 {
+				if mss, err := strconv.Atoi(args[0]); err == nil {
+					parsed.MSSFix = mss
+				}
+			}
 		case "tls-auth":
 			// Directive form: tls-auth [file] [direction]. The key itself
 			// arrives in the inline block; this only contributes the
@@ -926,6 +970,16 @@ func vpnGateEndpoint(node model.VpnGateNode) (*model.Endpoint, error) {
 	tlsOptions := map[string]interface{}{
 		"certificate": parsed.CA,
 	}
+	if parsed.RemoteCertTLS == "server" || parsed.RemoteCertTLS == "client" {
+		tlsOptions["remote_certificate_tls"] = parsed.RemoteCertTLS
+	}
+	if parsed.VerifyX509Name != "" {
+		tlsOptions["server_name"] = parsed.VerifyX509Name
+		switch parsed.VerifyX509NameType {
+		case "name", "name-prefix", "name-suffix", "subject":
+			tlsOptions["server_name_type"] = parsed.VerifyX509NameType
+		}
+	}
 	if parsed.ClientCertificate != "" {
 		tlsOptions["client_certificate"] = parsed.ClientCertificate
 	}
@@ -942,7 +996,20 @@ func vpnGateEndpoint(node model.VpnGateNode) (*model.Endpoint, error) {
 		}
 		tlsOptions["control_wrap"] = controlWrap
 	}
+	mtu := parsed.MTU
+	if mtu <= 0 || mtu > 1500 {
+		// The OpenVPN connection itself rides inside the WARP tunnel
+		// (WireGuard/MASQUE overhead on top of the volunteer link), so a
+		// full 1500 tun MTU fragments or black-holes large packets:
+		// small requests (generate_204) succeed while real browsing
+		// stalls. 1400 leaves room for both encapsulations.
+		mtu = 1400
+	}
 	options := map[string]interface{}{
+		"mtu":                   mtu,
+		"mss_fix":               1360,
+		"ping_interval":         "10s",
+		"ping_restart":          "60s",
 		"detour":                FreeNodeTag,
 		"server":                parsed.Server,
 		"server_port":           parsed.Port,
@@ -952,13 +1019,20 @@ func vpnGateEndpoint(node model.VpnGateNode) (*model.Endpoint, error) {
 		"auth":                  auth,
 		"tls":                   tlsOptions,
 	}
-	if parsed.AuthUserPass {
-		// VPN Gate's public standard credentials, published on
-		// vpngate.net for every server that asks: username "vpn",
-		// password "vpn". Only sent when the config enables
-		// auth-user-pass uncommented.
-		options["username"] = "vpn"
-		options["password"] = "vpn"
+	// VPN Gate's public standard credentials, published on vpngate.net
+	// for every server: username "vpn", password "vpn". The published
+	// configs comment auth-user-pass out, but many volunteer servers
+	// still require the login on top of the shared client certificate
+	// and answer AUTH_FAILED without it, so always send them; servers
+	// that do not ask ignore the extra credentials.
+	_ = parsed.AuthUserPass
+	options["username"] = "vpn"
+	options["password"] = "vpn"
+	switch parsed.Compression {
+	case "yes", "adaptive":
+		options["compression_lzo"] = parsed.Compression
+	case "lz4", "lz4-v2", "stub", "stub-v2":
+		options["compression"] = parsed.Compression
 	}
 	rawOptions, err := json.Marshal(options)
 	if err != nil {
@@ -1422,7 +1496,7 @@ func (s *VpnGateService) TestVpnGate() (*VpnGateTest, error) {
 		return nil, common.NewError("no VPN Gate exit group yet; enable the pool, configure warp-free and refresh first")
 	}
 	test := &VpnGateTest{TestedAt: time.Now()}
-	delay := s.CheckOutbound(VpnGateExitTag, "")
+	delay := s.CheckOutboundDelay(VpnGateExitTag, "")
 	if corePtr == nil {
 		test.Error = "core not running"
 	} else {
@@ -1446,4 +1520,50 @@ func (s *VpnGateService) TestVpnGate() (*VpnGateTest, error) {
 	vpnGateLastTest = &stored
 	vpnGateTestMu.Unlock()
 	return test, nil
+}
+
+// VpnGateNodeTest is one selected node's real dial result. The pool
+// table's ping column is the official list's value measured by VPN Gate,
+// not by this server, so a node can show a fine ping and still refuse
+// the OpenVPN handshake through WARP; this test dials through the node's
+// own endpoint tag and reports the exit IP it actually reaches.
+type VpnGateNodeTest struct {
+	Tag     string `json:"tag"`
+	OK      bool   `json:"ok"`
+	ExitIP  string `json:"exit_ip,omitempty"`
+	DelayMs uint16 `json:"delay_ms,omitempty"`
+	Error   string `json:"error,omitempty"`
+}
+
+// TestVpnGateNodes dials through every selected node's endpoint tag in
+// parallel and reports per-node results. A failed node is a result, not
+// an error; only a missing pool is an error.
+func (s *VpnGateService) TestVpnGateNodes() ([]VpnGateNodeTest, error) {
+	status, err := s.GetVpnGatePool()
+	if err != nil {
+		return nil, err
+	}
+	results := make([]VpnGateNodeTest, len(status.Selected))
+	var wg sync.WaitGroup
+	for i, node := range status.Selected {
+		wg.Add(1)
+		go func(i int, tag string) {
+			defer wg.Done()
+			result := VpnGateNodeTest{Tag: tag}
+			if tag == "" {
+				result.Error = "node not materialised; enable the pool, configure warp-free and refresh first"
+			} else if corePtr == nil {
+				result.Error = "core not running"
+			} else {
+				exit := corePtr.CheckExitIP(tag)
+				result.OK = exit.OK
+				result.ExitIP = exit.IP
+				result.DelayMs = exit.Delay
+				result.Error = exit.Error
+			}
+			results[i] = result
+		}(i, node.Tag)
+	}
+	wg.Wait()
+	return results, nil
 }

@@ -441,7 +441,9 @@ func (s *ConfigService) stopCoreLocked() error {
 	return nil
 }
 
-func (s *ConfigService) CheckOutbound(tag string, link string) core.CheckOutboundResult {
+// CheckOutboundDelay is CheckOutbound without the exit-IP lookup, for
+// callers that run CheckExitIP themselves.
+func (s *ConfigService) CheckOutboundDelay(tag string, link string) core.CheckOutboundResult {
 	if tag == "" {
 		return core.CheckOutboundResult{Error: "missing query parameter: tag"}
 	}
@@ -449,6 +451,18 @@ func (s *ConfigService) CheckOutbound(tag string, link string) core.CheckOutboun
 		return core.CheckOutboundResult{Error: "core not running"}
 	}
 	return corePtr.CheckOutbound(tag, link)
+}
+
+func (s *ConfigService) CheckOutbound(tag string, link string) core.CheckOutboundResult {
+	result := s.CheckOutboundDelay(tag, link)
+	if result.OK {
+		exit := corePtr.CheckExitIP(tag)
+		result.IP = exit.IP
+		if !exit.OK {
+			result.IPError = exit.Error
+		}
+	}
+	return result
 }
 
 // Save applies one object's change. configBase is the ConfigStamp of the config
@@ -594,6 +608,18 @@ func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initU
 		if act == "edit" {
 			if _, use, err = useOfEdited(tx, model.Outbound{}, data); err != nil {
 				return nil, err
+			}
+		}
+		if act == "del" {
+			// Deleting a masque outbound hot closes its tunnel while the
+			// box context lives on; restart so the box context is
+			// cancelled and its read loop ends (see route_refs.go).
+			var tag string
+			if json.Unmarshal(data, &tag) == nil {
+				var outboundType string
+				if tx.Model(model.Outbound{}).Select("type").Where("tag = ?", tag).Find(&outboundType).Error == nil && outboundType == "masque" {
+					use.box = true
+				}
 			}
 		}
 		err = s.OutboundService.Save(tx, act, data)
