@@ -21,7 +21,7 @@ on:
       - dev/free-node-exit
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: build-${{ github.ref }}
@@ -221,3 +221,18 @@ jobs:
             dist/SHA256SUMS
           retention-days: 30
           if-no-files-found: error
+      # Publish/update the rolling dev-latest release so the one-line
+      # installer (install.sh, releases/latest) can fetch these tarballs.
+      - name: Publish dev-latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          gh release delete dev-latest --yes --cleanup-tag || true
+          gh release create dev-latest \
+            dist/s-ui-linux-amd64.tar.gz \
+            dist/s-ui-linux-arm64.tar.gz \
+            dist/SHA256SUMS \
+            --target "${{ github.sha }}" \
+            --title "s-ui free-node dev-latest" \
+            --notes "Rolling build from dev/free-node-exit @ ${{ github.sha }}. Install/update: bash <(curl -Ls https://raw.githubusercontent.com/tmdsb0/s-ui/dev/free-node-exit/install.sh)"
