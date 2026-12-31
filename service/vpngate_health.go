@@ -1,0 +1,622 @@
+package service
+
+// VPN Gate exit health: waiting for tunnels, probing them, and rebuilding
+// the ones the kernel will not revive on its own.
+//
+// Why this exists (the "sometimes the test passes, then no web page
+// loads" failure): an openvpn-client endpoint dials eagerly at core
+// start, but until its handshake and tunnel configuration finish every
+// dial through it fails immediately with "endpoint is not ready yet" --
+// the kernel never waits. The panel used to dial straight away, so a
+// node test raced the handshake and surfaced that error verbatim, and
+// routed traffic did the same. Worse, a terminal failure (AUTH_FAILED
+// under the default auth-retry none, a certificate or cipher error)
+// stops the sing-openvpn supervisor permanently: the endpoint stays
+// not-ready, logging one line per routed connection, until the core
+// restarts. Retryable failures do reconnect with backoff inside the
+// kernel, but nothing reported whether a pinned exit was connecting,
+// ready, or dead.
+//
+// So: tests wait for readiness (bounded, cancellable) before dialling
+// and classify the outcome; every materialised node -- the manual pick,
+// the auto group's members, per-client pins -- is prewarmed after
+// materialisation and watched by a background monitor that probes the
+// real exit IP, and rebuilds a terminally failed (or long-stuck)
+// endpoint in place with backoff instead of leaving it dead. The state
+// is reported on getVpnGatePool's nodes and getClientExits so the
+// operator can see which exit is actually usable.
+
+import (
+	"context"
+	"errors"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/alireza0/s-ui/core"
+	"github.com/alireza0/s-ui/database"
+	"github.com/alireza0/s-ui/database/model"
+	"github.com/alireza0/s-ui/logger"
+)
+
+// VpnGateHealth is one materialised node's exit health, as reported on
+// each getVpnGatePool node and each getClientExits pin. State is
+// "connecting" (handshake/reconnect in progress), "ready" (tunnel up
+// and the exit IP probe passed), "failed" (terminal error, stuck
+// connecting, or tunnel up but egress probe failing) or "unknown"
+// (not materialised, or the core is not running). LastCheck is the
+// RFC3339 time of the last completed probe, empty when none ran.
+type VpnGateHealth struct {
+	State     string `json:"state"`
+	ExitIP    string `json:"exit_ip"`
+	LatencyMs int    `json:"latency_ms"`
+	LastCheck string `json:"last_check"`
+	Error     string `json:"error"`
+}
+
+const (
+	VpnGateHealthConnecting = "connecting"
+	VpnGateHealthReady      = "ready"
+	VpnGateHealthFailed     = "failed"
+	VpnGateHealthUnknown    = "unknown"
+)
+
+// Test result categories for testVpnGateNodes / testVpnGate.
+const (
+	VpnGateTestOK          = "ok"
+	VpnGateTestTimeout     = "timeout"     // still connecting at the wait deadline
+	VpnGateTestAuthFailed  = "auth_failed" // authentication or handshake failure
+	VpnGateTestUnreachable = "unreachable" // node/network did not answer
+	VpnGateTestError       = "error"       // anything else (core down, not materialised, ...)
+)
+
+const (
+	// vpnGateReadyWait bounds how long a node test waits for the tunnel
+	// before dialling. A volunteer server reached through WARP can take
+	// tens of seconds to handshake; 45s covers a slow handshake plus a
+	// supervisor retry or two without hanging the page forever.
+	vpnGateReadyWait = 45 * time.Second
+	// vpnGateProbeTimeout bounds the exit-IP dial once the tunnel is up.
+	vpnGateProbeTimeout = 15 * time.Second
+	// The monitor re-reads endpoint state on this cadence; a ready node
+	// is re-probed at most every vpnGateReprobeInterval so the echo
+	// service is not hammered through every tunnel.
+	vpnGateMonitorInterval   = 10 * time.Second
+	vpnGateReprobeInterval   = 90 * time.Second
+	vpnGateConnectingStuck   = 3 * time.Minute
+	vpnGateConnectingRebuild = 5 * time.Minute
+	vpnGateProbeFailRebuild  = 3
+)
+
+// vpnGateCoreProbe is the slice of the running core the health code
+// drives, so tests can substitute a fake tunnel instead of a real one.
+type vpnGateCoreProbe interface {
+	IsRunning() bool
+	OpenVPNEndpointStatus(tag string) core.EndpointStatus
+	WaitEndpointReady(ctx context.Context, tag string, timeout time.Duration) (core.EndpointStatus, error)
+	CheckExitIPContext(ctx context.Context, tag string, timeout time.Duration) core.ExitIPResult
+	RemoveEndpoint(tag string) error
+	AddEndpoint(config []byte) error
+	ReplaceOutbound(oldTag string, config []byte) error
+}
+
+// vpnGateProbeOverride replaces the running core in tests.
+var vpnGateProbeOverride vpnGateCoreProbe
+
+func vpnGateCore() vpnGateCoreProbe {
+	if vpnGateProbeOverride != nil {
+		return vpnGateProbeOverride
+	}
+	if corePtr == nil {
+		return nil
+	}
+	return corePtr
+}
+
+// --- registry ---------------------------------------------------------------
+
+type vpnGateHealthEntry struct {
+	health          VpnGateHealth
+	failures        int
+	nextRebuild     time.Time
+	connectingSince time.Time
+	probing         bool
+}
+
+var (
+	vpnGateHealthMu    sync.Mutex
+	vpnGateHealthByTag = map[string]*vpnGateHealthEntry{}
+	vpnGateMonitorOnce sync.Once
+	vpnGateMonitorStop = make(chan struct{})
+)
+
+// vpnGateHealthSnapshot is the health reported for tag right now. A tag
+// with no entry (never materialised, or not yet checked) and a stopped
+// core both report unknown rather than a stale ready.
+func vpnGateHealthSnapshot(tag string) VpnGateHealth {
+	unknown := VpnGateHealth{State: VpnGateHealthUnknown}
+	if tag == "" {
+		return unknown
+	}
+	probe := vpnGateCore()
+	if probe == nil || !probe.IsRunning() {
+		vpnGateHealthMu.Lock()
+		entry := vpnGateHealthByTag[tag]
+		vpnGateHealthMu.Unlock()
+		if entry != nil {
+			unknown.LastCheck = entry.health.LastCheck
+		}
+		return unknown
+	}
+	vpnGateHealthMu.Lock()
+	defer vpnGateHealthMu.Unlock()
+	entry := vpnGateHealthByTag[tag]
+	if entry == nil {
+		return unknown
+	}
+	return entry.health
+}
+
+func vpnGateHealthEntryFor(tag string) *vpnGateHealthEntry {
+	vpnGateHealthMu.Lock()
+	defer vpnGateHealthMu.Unlock()
+	entry := vpnGateHealthByTag[tag]
+	if entry == nil {
+		entry = &vpnGateHealthEntry{health: VpnGateHealth{State: VpnGateHealthUnknown}}
+		vpnGateHealthByTag[tag] = entry
+	}
+	return entry
+}
+
+// recordVpnGateProbe folds one completed exit-IP probe (from a test or
+// the monitor) into the registry.
+func recordVpnGateProbe(tag string, exit core.ExitIPResult) {
+	entry := vpnGateHealthEntryFor(tag)
+	vpnGateHealthMu.Lock()
+	defer vpnGateHealthMu.Unlock()
+	entry.health.LastCheck = time.Now().UTC().Format(time.RFC3339)
+	if exit.OK {
+		entry.health.State = VpnGateHealthReady
+		entry.health.ExitIP = exit.IP
+		entry.health.LatencyMs = int(exit.Delay)
+		entry.health.Error = ""
+		entry.failures = 0
+		entry.nextRebuild = time.Time{}
+		entry.connectingSince = time.Time{}
+	} else {
+		entry.health.State = VpnGateHealthFailed
+		entry.health.ExitIP = ""
+		entry.health.LatencyMs = 0
+		entry.health.Error = exit.Error
+	}
+}
+
+// vpnGateRebuildBackoff is the delay before the next rebuild attempt
+// after failures consecutive failures: 15s doubling to a 5m cap, so a
+// permanently dead volunteer server is retried a few times an hour,
+// not in a hot loop that spams the log and the server.
+func vpnGateRebuildBackoff(failures int) time.Duration {
+	if failures < 1 {
+		failures = 1
+	}
+	backoff := 15 * time.Second << min(failures-1, 5)
+	if backoff > 5*time.Minute {
+		backoff = 5 * time.Minute
+	}
+	return backoff
+}
+
+// classifyVpnGateFailure maps a failure text to a test category. The
+// kernel does not expose the last retryable error (an AUTH_FAILED under
+// auth-retry nointeract retries silently), so classification works from
+// the terminal error text and the probe dial error, which between them
+// carry the authentication, certificate, handshake and network causes.
+func classifyVpnGateFailure(errorText string) string {
+	text := strings.ToLower(errorText)
+	switch {
+	case strings.Contains(text, "authentication failed"),
+		strings.Contains(text, "auth_failed"),
+		strings.Contains(text, "auth failed"),
+		strings.Contains(text, "certificate"),
+		strings.Contains(text, "x509"),
+		strings.Contains(text, "handshake"),
+		strings.Contains(text, "cipher negotiation"),
+		strings.Contains(text, "tls"),
+		strings.Contains(text, "challenge"):
+		return VpnGateTestAuthFailed
+	case strings.Contains(text, "timeout"),
+		strings.Contains(text, "deadline"),
+		strings.Contains(text, "connection refused"),
+		strings.Contains(text, "no route"),
+		strings.Contains(text, "unreachable"),
+		strings.Contains(text, "no such host"),
+		strings.Contains(text, "lookup"),
+		strings.Contains(text, "connection reset"),
+		strings.Contains(text, "i/o timeout"),
+		strings.Contains(text, "eof"):
+		return VpnGateTestUnreachable
+	default:
+		return VpnGateTestError
+	}
+}
+
+// --- node test --------------------------------------------------------------
+
+// testVpnGateNode waits for one node's tunnel, then dials through it
+// for the real exit IP. It never reports the kernel's "endpoint is not
+// ready yet" and never calls a node usable on handshake alone: ok means
+// the echo service answered through the tunnel.
+func testVpnGateNode(ctx context.Context, node VpnGateSelectedNode) VpnGateNodeTest {
+	result := VpnGateNodeTest{ID: node.ID, Tag: node.Tag}
+	probe := vpnGateCore()
+	switch {
+	case node.Tag == "":
+		result.Category = VpnGateTestError
+		result.Error = "node not materialised; enable the pool, configure warp-free and refresh first"
+		return result
+	case probe == nil || !probe.IsRunning():
+		result.Category = VpnGateTestError
+		result.Error = "core not running"
+		return result
+	}
+
+	status, err := probe.WaitEndpointReady(ctx, node.Tag, vpnGateReadyWait)
+	if err != nil {
+		var terminal *core.EndpointTerminalError
+		switch {
+		case errors.As(err, &terminal):
+			result.Category = classifyVpnGateFailure(terminal.Reason)
+			if result.Category == VpnGateTestError {
+				result.Category = VpnGateTestAuthFailed
+			}
+			result.Error = terminal.Reason
+			recordVpnGateFailure(node.Tag, terminal.Reason)
+		case errors.Is(err, core.ErrEndpointWaitTimeout):
+			result.Category = VpnGateTestTimeout
+			result.Error = "still connecting after " + vpnGateReadyWait.String() +
+				" (handshake/authentication not completing; the node may be down, full, or refusing the login)"
+			recordVpnGateConnecting(node.Tag)
+		default: // context cancelled by the caller
+			result.Category = VpnGateTestError
+			result.Error = err.Error()
+		}
+		return result
+	}
+	if !status.Found || !status.IsOpenVPN {
+		result.Category = VpnGateTestError
+		result.Error = "endpoint " + node.Tag + " is not in the running core; refresh the pool"
+		return result
+	}
+
+	exit := probe.CheckExitIPContext(ctx, node.Tag, vpnGateProbeTimeout)
+	recordVpnGateProbe(node.Tag, exit)
+	result.OK = exit.OK
+	result.ExitIP = exit.IP
+	result.DelayMs = exit.Delay
+	result.LatencyMs = int(exit.Delay)
+	if exit.OK {
+		result.Category = VpnGateTestOK
+	} else {
+		result.Category = classifyVpnGateFailure(exit.Error)
+		result.Error = exit.Error
+	}
+	return result
+}
+
+func recordVpnGateFailure(tag, errorText string) {
+	entry := vpnGateHealthEntryFor(tag)
+	vpnGateHealthMu.Lock()
+	defer vpnGateHealthMu.Unlock()
+	entry.health.State = VpnGateHealthFailed
+	entry.health.ExitIP = ""
+	entry.health.LatencyMs = 0
+	entry.health.Error = errorText
+	entry.health.LastCheck = time.Now().UTC().Format(time.RFC3339)
+}
+
+func recordVpnGateConnecting(tag string) {
+	entry := vpnGateHealthEntryFor(tag)
+	vpnGateHealthMu.Lock()
+	defer vpnGateHealthMu.Unlock()
+	if entry.health.State != VpnGateHealthReady {
+		entry.health.State = VpnGateHealthConnecting
+	}
+	entry.health.LastCheck = time.Now().UTC().Format(time.RFC3339)
+}
+
+// --- monitor / prewarm / rebuild --------------------------------------------
+
+// StartVpnGateHealthMonitor starts the background health monitor once.
+// The app calls it at startup; pool/client-exit reads and materialisation
+// also ensure it, so a monitor missed at boot still starts on first use.
+func StartVpnGateHealthMonitor() {
+	if corePtr == nil {
+		// No core object yet (early boot, or a test with no core):
+		// do not consume the once, a later call starts it for real.
+		return
+	}
+	vpnGateMonitorOnce.Do(func() {
+		go vpnGateHealthLoop()
+	})
+}
+
+func vpnGateHealthLoop() {
+	ticker := time.NewTicker(vpnGateMonitorInterval)
+	defer ticker.Stop()
+	// First pass soon after start: prewarm whatever was materialised
+	// before the panel (re)started instead of waiting a full interval.
+	vpnGateHealthTick(context.Background())
+	for {
+		select {
+		case <-vpnGateMonitorStop:
+			return
+		case <-ticker.C:
+			vpnGateHealthTick(context.Background())
+		}
+	}
+}
+
+// prewarmVpnGateHealth kicks an immediate wait-and-probe for every
+// materialised node, after a refresh/selection/pin restart put fresh
+// endpoints in the core. It runs in the background: materialisation
+// returns at once, health fills in as tunnels come up.
+func prewarmVpnGateHealth() {
+	StartVpnGateHealthMonitor()
+	go func() {
+		probe := vpnGateCore()
+		if probe == nil || !probe.IsRunning() {
+			return
+		}
+		tags := vpnGateMaterialisedTags()
+		// Tags are reused across refreshes (vpngate-jp-1 is whoever
+		// ranks first now): drop the previous node's health so its
+		// exit IP is never attributed to the new node.
+		vpnGateHealthMu.Lock()
+		for _, tag := range tags {
+			delete(vpnGateHealthByTag, tag)
+		}
+		vpnGateHealthMu.Unlock()
+		var wg sync.WaitGroup
+		for _, tag := range tags {
+			wg.Add(1)
+			go func(tag string) {
+				defer wg.Done()
+				// Wait for the handshake instead of probing a tunnel
+				// that cannot answer yet; the check that follows
+				// records the resulting state.
+				_, _ = probe.WaitEndpointReady(context.Background(), tag, vpnGateReadyWait)
+				vpnGateCheckTag(context.Background(), tag)
+			}(tag)
+		}
+		wg.Wait()
+	}()
+}
+
+// vpnGateMaterialisedTags lists the managed endpoint tags in the
+// database: the exit group's members and the per-client pins. Those are
+// exactly the pinned exits that must stay warm.
+func vpnGateMaterialisedTags() []string {
+	db := database.GetDB()
+	if db == nil {
+		return nil
+	}
+	var endpoints []model.Endpoint
+	if err := db.Find(&endpoints).Error; err != nil {
+		return nil
+	}
+	var tags []string
+	for _, endpoint := range endpoints {
+		if vpnGateManagedEndpoint(endpoint) || vpnGateUserManagedEndpoint(endpoint) {
+			tags = append(tags, endpoint.Tag)
+		}
+	}
+	return tags
+}
+
+func vpnGateHealthTick(ctx context.Context) {
+	probe := vpnGateCore()
+	if probe == nil || !probe.IsRunning() {
+		return
+	}
+	tags := vpnGateMaterialisedTags()
+	live := make(map[string]bool, len(tags))
+	for _, tag := range tags {
+		live[tag] = true
+	}
+	vpnGateHealthMu.Lock()
+	for tag := range vpnGateHealthByTag {
+		if !live[tag] {
+			delete(vpnGateHealthByTag, tag)
+		}
+	}
+	vpnGateHealthMu.Unlock()
+	for _, tag := range tags {
+		vpnGateCheckTag(ctx, tag)
+	}
+}
+
+// vpnGateCheckTag advances one node's health state machine by one step:
+// probe a connected tunnel, note a connecting one, and rebuild a
+// terminally failed or long-stuck endpoint when its backoff allows.
+// One check per tag at a time; a slow probe never stacks up.
+func vpnGateCheckTag(ctx context.Context, tag string) {
+	probe := vpnGateCore()
+	if probe == nil || !probe.IsRunning() {
+		return
+	}
+	entry := vpnGateHealthEntryFor(tag)
+	vpnGateHealthMu.Lock()
+	if entry.probing {
+		vpnGateHealthMu.Unlock()
+		return
+	}
+	entry.probing = true
+	vpnGateHealthMu.Unlock()
+	defer func() {
+		vpnGateHealthMu.Lock()
+		entry.probing = false
+		vpnGateHealthMu.Unlock()
+	}()
+
+	now := time.Now()
+	status := probe.OpenVPNEndpointStatus(tag)
+	switch {
+	case !status.Found || !status.IsOpenVPN:
+		vpnGateHealthMu.Lock()
+		entry.health = VpnGateHealth{State: VpnGateHealthUnknown, LastCheck: entry.health.LastCheck}
+		vpnGateHealthMu.Unlock()
+	case status.Ready():
+		vpnGateHealthMu.Lock()
+		// A ready node re-probes on the slow cadence; a failed egress
+		// re-probes at most every 30s so a dead tunnel is not dialled
+		// on every monitor tick.
+		fresh := entry.health.LastCheck != "" &&
+			((entry.health.State == VpnGateHealthReady &&
+				now.Sub(parseVpnGateHealthTime(entry.health.LastCheck)) < vpnGateReprobeInterval) ||
+				(entry.health.State == VpnGateHealthFailed &&
+					now.Sub(parseVpnGateHealthTime(entry.health.LastCheck)) < 30*time.Second))
+		entry.connectingSince = time.Time{}
+		vpnGateHealthMu.Unlock()
+		if fresh {
+			return
+		}
+		exit := probe.CheckExitIPContext(ctx, tag, vpnGateProbeTimeout)
+		recordVpnGateProbe(tag, exit)
+		if exit.OK {
+			return
+		}
+		// Tunnel up, egress dead (server NAT gone, MTU black hole):
+		// a few failed probes earn a rebuild, with backoff.
+		vpnGateHealthMu.Lock()
+		entry.failures++
+		due := entry.failures >= vpnGateProbeFailRebuild && !now.Before(entry.nextRebuild)
+		vpnGateHealthMu.Unlock()
+		if due {
+			vpnGateRebuildTag(tag, "egress probe failing through a connected tunnel: "+exit.Error)
+		}
+	case status.Terminal():
+		// The supervisor stopped for good; only a rebuild revives it.
+		vpnGateHealthMu.Lock()
+		entry.health.State = VpnGateHealthFailed
+		entry.health.ExitIP = ""
+		entry.health.LatencyMs = 0
+		entry.health.Error = status.Error
+		entry.health.LastCheck = now.UTC().Format(time.RFC3339)
+		if entry.nextRebuild.IsZero() {
+			entry.failures++
+			entry.nextRebuild = now.Add(vpnGateRebuildBackoff(entry.failures))
+		}
+		due := !now.Before(entry.nextRebuild)
+		vpnGateHealthMu.Unlock()
+		if due {
+			vpnGateRebuildTag(tag, "terminal endpoint failure: "+status.Error)
+		}
+	default: // connecting / auth-pending: kernel supervisor is retrying
+		vpnGateHealthMu.Lock()
+		if entry.connectingSince.IsZero() {
+			entry.connectingSince = now
+		}
+		connectingFor := now.Sub(entry.connectingSince)
+		if connectingFor >= vpnGateConnectingStuck {
+			entry.health.State = VpnGateHealthFailed
+			entry.health.Error = "still connecting after " + connectingFor.Round(time.Second).String() +
+				" (handshake/authentication not completing; supervisor keeps retrying)"
+		} else {
+			entry.health.State = VpnGateHealthConnecting
+			if status.State == "auth-pending" {
+				entry.health.Error = "waiting for authentication"
+			} else {
+				entry.health.Error = ""
+			}
+		}
+		entry.health.ExitIP = ""
+		entry.health.LatencyMs = 0
+		due := connectingFor >= vpnGateConnectingRebuild && !now.Before(entry.nextRebuild)
+		vpnGateHealthMu.Unlock()
+		if due {
+			vpnGateRebuildTag(tag, "stuck connecting for "+connectingFor.Round(time.Second).String())
+		}
+	}
+}
+
+func parseVpnGateHealthTime(value string) time.Time {
+	parsed, err := time.Parse(time.RFC3339, value)
+	if err != nil {
+		return time.Time{}
+	}
+	return parsed
+}
+
+// vpnGateRebuildTag replaces one managed endpoint in the running core
+// with a fresh instance built from its stored row, then re-creates the
+// exit group when the tag is a group member: urltest/selector groups
+// cache member endpoint pointers at start, so a rebuilt endpoint the
+// group does not re-resolve would leave routed traffic dialling the
+// dead instance. Per-client endpoints are resolved by tag per
+// connection and need no group step. Failures back off; success resets
+// the entry to connecting for the monitor to probe.
+func vpnGateRebuildTag(tag, reason string) {
+	probe := vpnGateCore()
+	db := database.GetDB()
+	if probe == nil || db == nil {
+		return
+	}
+	entry := vpnGateHealthEntryFor(tag)
+	fail := func(err error) {
+		vpnGateHealthMu.Lock()
+		entry.failures++
+		entry.nextRebuild = time.Now().Add(vpnGateRebuildBackoff(entry.failures))
+		entry.health.State = VpnGateHealthFailed
+		entry.health.Error = "rebuild failed: " + err.Error()
+		entry.health.LastCheck = time.Now().UTC().Format(time.RFC3339)
+		vpnGateHealthMu.Unlock()
+		logger.Warning("vpngate health: rebuild ", tag, " failed: ", err)
+	}
+
+	var endpoint model.Endpoint
+	if err := db.Where("tag = ?", tag).Limit(1).Find(&endpoint).Error; err != nil {
+		fail(err)
+		return
+	}
+	if endpoint.Tag != tag || (!vpnGateManagedEndpoint(endpoint) && !vpnGateUserManagedEndpoint(endpoint)) {
+		// No longer materialised (refresh removed it): nothing to revive.
+		vpnGateHealthMu.Lock()
+		delete(vpnGateHealthByTag, tag)
+		vpnGateHealthMu.Unlock()
+		return
+	}
+	config, err := endpoint.MarshalJSON()
+	if err != nil {
+		fail(err)
+		return
+	}
+	logger.Info("vpngate health: rebuilding endpoint ", tag, " (", reason, ")")
+	if err := probe.RemoveEndpoint(tag); err != nil && !errors.Is(err, os.ErrInvalid) {
+		fail(err)
+		return
+	}
+	if err := probe.AddEndpoint(config); err != nil {
+		fail(err)
+		return
+	}
+	if vpnGateManagedEndpoint(endpoint) {
+		var group model.Outbound
+		if err := db.Where("tag = ?", VpnGateExitTag).Limit(1).Find(&group).Error; err == nil &&
+			group.Tag == VpnGateExitTag && (group.Type == "urltest" || group.Type == "selector") {
+			groupConfig, err := group.MarshalJSON()
+			if err == nil {
+				err = probe.ReplaceOutbound(VpnGateExitTag, groupConfig)
+			}
+			if err != nil {
+				fail(err)
+				return
+			}
+		}
+	}
+	vpnGateHealthMu.Lock()
+	entry.health = VpnGateHealth{State: VpnGateHealthConnecting, LastCheck: time.Now().UTC().Format(time.RFC3339)}
+	entry.connectingSince = time.Now()
+	entry.nextRebuild = time.Now().Add(vpnGateRebuildBackoff(entry.failures + 1))
+	vpnGateHealthMu.Unlock()
+}

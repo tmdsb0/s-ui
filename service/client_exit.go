@@ -71,6 +71,12 @@ type ClientExits struct {
 	Options    []string          `json:"options"`
 	ExitExists map[string]bool   `json:"exit_exists"`
 	Offline    map[string]bool   `json:"offline"`
+	// Health maps every client name to its pinned exit's live health
+	// (same shape as getVpnGatePool's node health): a vpngate:<node>
+	// pin reports that node's endpoint, an exit-vpngate pin the best
+	// selected node's, an offline pin failed with the reason, and
+	// direct/warp-free/unpinned clients unknown.
+	Health map[string]VpnGateHealth `json:"health"`
 }
 
 // parseClientExitNode reads a "vpngate:<hostname>|<ip>" contract value
@@ -253,6 +259,7 @@ func syncClientVpnGateEndpoints(tx *gorm.DB) (bool, error) {
 // without a pin are listed with an empty exit value, so the page needs
 // no second call to draw its rows.
 func (s *ClientExitService) GetClientExits() (*ClientExits, error) {
+	StartVpnGateHealthMonitor()
 	db := database.GetDB()
 	var clients []model.Client
 	if err := db.Model(model.Client{}).Order("id").Find(&clients).Error; err != nil {
@@ -273,13 +280,19 @@ func (s *ClientExitService) GetClientExits() (*ClientExits, error) {
 		return nil, err
 	}
 	poolIDs := map[string]bool{}
+	var selectedTags []string
 	if db.Migrator().HasTable(&model.VpnGateNode{}) {
 		var nodes []model.VpnGateNode
-		if err := db.Select("hostname", "ip").Find(&nodes).Error; err != nil {
+		if err := db.Select("hostname", "ip", "selected", "tag").Find(&nodes).Error; err != nil {
 			return nil, err
 		}
 		for _, node := range nodes {
 			poolIDs[vpnGateNodeID(node)] = true
+		}
+		for _, node := range selectedVpnGateNodes(nodes) {
+			if node.Tag != "" {
+				selectedTags = append(selectedTags, node.Tag)
+			}
 		}
 	}
 
@@ -288,10 +301,12 @@ func (s *ClientExitService) GetClientExits() (*ClientExits, error) {
 		Options:    []string{ExitDirect, FreeNodeTag, ExitVPNGate},
 		ExitExists: map[string]bool{},
 		Offline:    map[string]bool{},
+		Health:     map[string]VpnGateHealth{},
 	}
 	for _, client := range clients {
 		result.Exits[client.Name] = ""
 		result.ExitExists[client.Name] = true
+		result.Health[client.Name] = VpnGateHealth{State: VpnGateHealthUnknown}
 		if mapping, ok := pinned[client.Name]; ok {
 			result.Exits[client.Name] = mapping.Exit
 			if tag, known := clientExitTargetTag(mapping.Exit); known {
@@ -299,12 +314,44 @@ func (s *ClientExitService) GetClientExits() (*ClientExits, error) {
 			} else {
 				result.ExitExists[client.Name] = false
 			}
-			if nodeID, isNode := parseClientExitNode(mapping.Exit); isNode && !poolIDs[nodeID] {
-				result.Offline[client.Name] = true
+			if nodeID, isNode := parseClientExitNode(mapping.Exit); isNode {
+				if !poolIDs[nodeID] {
+					result.Offline[client.Name] = true
+					result.Health[client.Name] = VpnGateHealth{
+						State: VpnGateHealthFailed,
+						Error: "pinned node " + nodeID + " is no longer in the pool; exit fails closed",
+					}
+				} else {
+					result.Health[client.Name] = vpnGateHealthSnapshot(vpnGateUserEndpointTag(nodeID))
+				}
+			} else if mapping.Exit == ExitVPNGate {
+				result.Health[client.Name] = vpnGateGroupHealth(selectedTags)
 			}
 		}
 	}
 	return result, nil
+}
+
+// vpnGateGroupHealth aggregates the selected nodes' health for an
+// exit-vpngate pin: ready when any member is ready (that is what the
+// group can route through), else connecting when any is connecting,
+// else the first member's failure.
+func vpnGateGroupHealth(selectedTags []string) VpnGateHealth {
+	best := VpnGateHealth{State: VpnGateHealthUnknown}
+	for _, tag := range selectedTags {
+		health := vpnGateHealthSnapshot(tag)
+		switch health.State {
+		case VpnGateHealthReady:
+			return health
+		case VpnGateHealthConnecting:
+			best = health
+		case VpnGateHealthFailed:
+			if best.State == VpnGateHealthUnknown {
+				best = health
+			}
+		}
+	}
+	return best
 }
 
 // SetClientExit pins clientName to exit, or removes the pin when exit is
@@ -415,6 +462,7 @@ func (s *ClientExitService) SetClientExit(clientName string, exit string) (*Clie
 		}
 		return exits, common.NewErrorf("exit stored but core restart failed: %v", err)
 	}
+	prewarmVpnGateHealth()
 	return s.GetClientExits()
 }
 

@@ -4,6 +4,9 @@ import (
 	"context"
 	"io"
 	"os"
+	"strconv"
+	"strings"
+	"sync"
 	"time"
 
 	suiLog "github.com/alireza0/s-ui/logger"
@@ -161,12 +164,73 @@ type observableLogger struct {
 	tag string
 }
 
+// notReadyLogLimiter rate-limits the kernel's per-connection
+// "endpoint is not ready yet" lines: a dead VPN Gate exit otherwise
+// writes one line per routed connection, burying the cause. One line
+// per endpoint tag per window passes, with the suppressed count
+// appended to the next line that does. The kernel has no such limiter,
+// so it lives here, where every core log line funnels through.
+type notReadyLogLimiter struct {
+	mu         sync.Mutex
+	window     time.Duration
+	lastShown  map[string]time.Time
+	suppressed map[string]int
+}
+
+var sharedNotReadyLimiter = &notReadyLogLimiter{
+	window:     30 * time.Second,
+	lastShown:  map[string]time.Time{},
+	suppressed: map[string]int{},
+}
+
+// allow reports whether a not-ready line for key may be shown now, and
+// how many were suppressed since the last shown line.
+func (l *notReadyLogLimiter) allow(key string, now time.Time) (bool, int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if last, seen := l.lastShown[key]; seen && now.Sub(last) < l.window {
+		l.suppressed[key]++
+		return false, 0
+	}
+	suppressed := l.suppressed[key]
+	l.suppressed[key] = 0
+	l.lastShown[key] = now
+	return true, suppressed
+}
+
+// notReadyLogKey extracts the endpoint tag a not-ready line belongs to
+// ("endpoint/openvpn-client[vpngate-jp-1] connection open ..."), so
+// each dead exit is limited separately; "" when the line is not a
+// not-ready line at all.
+func notReadyLogKey(tag, msg string) string {
+	if !strings.Contains(msg, "endpoint is not ready yet") {
+		return ""
+	}
+	for _, text := range []string{tag, msg} {
+		if start := strings.Index(text, "["); start >= 0 {
+			if end := strings.Index(text[start:], "]"); end > 1 {
+				return text[start+1 : start+end]
+			}
+		}
+	}
+	return tag
+}
+
 func (l *observableLogger) Log(ctx context.Context, level log.Level, args []any) {
 	level = log.OverrideLevelFromContext(level, ctx)
 	if level > l.level {
 		return
 	}
 	msg := F.ToString(args...)
+	if key := notReadyLogKey(l.tag, msg); key != "" {
+		allowed, suppressed := sharedNotReadyLimiter.allow(key, time.Now())
+		if !allowed {
+			return
+		}
+		if suppressed > 0 {
+			msg += " (suppressed " + strconv.Itoa(suppressed) + " similar lines in the last 30s)"
+		}
+	}
 	switch level {
 	case log.LevelInfo:
 		suiLog.Info(l.tag, msg)

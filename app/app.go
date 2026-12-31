@@ -94,6 +94,10 @@ func (a *APP) Start() error {
 			logger.Error(err)
 		}
 	}
+	// Watch the materialised VPN Gate exits from boot: prewarm their
+	// health, and rebuild one that fails terminally instead of leaving
+	// it answering "endpoint is not ready yet" until the next restart.
+	service.StartVpnGateHealthMonitor()
 
 	return nil
 }

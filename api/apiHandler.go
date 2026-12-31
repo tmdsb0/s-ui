@@ -305,12 +305,14 @@ func (a *APIHandler) setVpnGateConfig(c *gin.Context) {
 }
 
 func (a *APIHandler) testVpnGate(c *gin.Context) {
-	test, err := (&service.VpnGateService{}).TestVpnGate()
+	// The request context bounds the readiness wait: a closed page
+	// stops the test instead of leaving it dialling for 45s.
+	test, err := (&service.VpnGateService{}).TestVpnGate(c.Request.Context())
 	jsonObj(c, test, err)
 }
 
 func (a *APIHandler) testVpnGateNodes(c *gin.Context) {
-	results, err := (&service.VpnGateService{}).TestVpnGateNodes()
+	results, err := (&service.VpnGateService{}).TestVpnGateNodes(c.Request.Context())
 	jsonObj(c, results, err)
 }
 

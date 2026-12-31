@@ -24,6 +24,7 @@ import (
 	"encoding/base64"
 	"encoding/csv"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -33,6 +34,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/alireza0/s-ui/core"
 	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/database/model"
 	"github.com/alireza0/s-ui/logger"
@@ -147,17 +149,25 @@ type VpnGateSelectedNode struct {
 	Class        string `json:"class"`
 	ClassReason  string `json:"class_reason"`
 	Tag          string `json:"tag"`
+	// Health is the node's live exit health (service/vpngate_health.go):
+	// connecting/ready/failed for a materialised node, unknown for a
+	// pool row with no endpoint behind it or while the core is stopped.
+	Health VpnGateHealth `json:"health"`
 }
 
 // VpnGateTest is the last TestVpnGate result, kept in memory only, like
 // FreeNodeTest: it describes the running core, and a panel restart should
 // not resurrect a stale exit IP as if it were current.
 type VpnGateTest struct {
-	OK       bool      `json:"ok"`
-	ExitIP   string    `json:"exit_ip,omitempty"`
-	DelayMs  uint16    `json:"delay_ms,omitempty"`
-	Error    string    `json:"error,omitempty"`
-	TestedAt time.Time `json:"tested_at"`
+	OK bool `json:"ok"`
+	// Category classifies the outcome: ok, timeout (still connecting
+	// at the wait deadline), auth_failed, unreachable or error.
+	Category  string    `json:"category"`
+	ExitIP    string    `json:"exit_ip,omitempty"`
+	DelayMs   uint16    `json:"delay_ms,omitempty"`
+	LatencyMs int       `json:"latency_ms"`
+	Error     string    `json:"error,omitempty"`
+	TestedAt  time.Time `json:"tested_at"`
 }
 
 // VpnGatePoolStatus is what GetVpnGatePool returns.
@@ -1144,20 +1154,34 @@ func vpnGateEndpoint(node model.VpnGateNode) (*model.Endpoint, error) {
 		}
 		tlsOptions["control_wrap"] = controlWrap
 	}
+	// The OpenVPN connection itself rides inside the WARP tunnel
+	// (WireGuard/MASQUE overhead on top of the volunteer link), so a
+	// full-size tun MTU fragments or black-holes large packets: small
+	// requests (generate_204, the exit-IP echo) succeed while real
+	// browsing stalls. Cap the tunnel MTU at 1400 whatever the config
+	// says (a smaller configured MTU is kept), and ignore a pushed
+	// tun-mtu below: the kernel applies pushed options over the local
+	// MTU, and VPN Gate servers commonly push 1500, which silently
+	// undid the local cap.
 	mtu := parsed.MTU
-	if mtu <= 0 || mtu > 1500 {
-		// The OpenVPN connection itself rides inside the WARP tunnel
-		// (WireGuard/MASQUE overhead on top of the volunteer link), so a
-		// full 1500 tun MTU fragments or black-holes large packets:
-		// small requests (generate_204) succeed while real browsing
-		// stalls. 1400 leaves room for both encapsulations.
+	if mtu <= 0 || mtu > 1400 {
 		mtu = 1400
 	}
 	options := map[string]interface{}{
-		"mtu":                   mtu,
-		"mss_fix":               1360,
-		"ping_interval":         "10s",
-		"ping_restart":          "60s",
+		"mtu":           mtu,
+		"mss_fix":       1360,
+		"ping_interval": "10s",
+		"ping_restart":  "60s",
+		// Without auth_retry the kernel defaults to "none": the first
+		// AUTH_FAILED -- a full or restarting volunteer server answers
+		// that transiently -- is terminal, the supervisor stops, and
+		// the endpoint answers every later dial with "endpoint is not
+		// ready yet" until the core restarts. nointeract retries the
+		// same public credentials with the supervisor's backoff.
+		"auth_retry": "nointeract",
+		"pull_filters": []map[string]string{
+			{"action": "ignore", "text": "tun-mtu"},
+		},
 		"detour":                FreeNodeTag,
 		"server":                parsed.Server,
 		"server_port":           parsed.Port,
@@ -1235,7 +1259,11 @@ func vpnGateExitOutboundMode(tags []string, manual bool) (*model.Outbound, error
 	options, err := json.Marshal(map[string]interface{}{
 		"outbounds": tags,
 		"url":       "https://www.gstatic.com/generate_204",
-		"interval":  "3m",
+		// One minute, not three: a member whose tunnel dropped keeps
+		// receiving routed traffic (and failing it) until the next
+		// urltest round demotes it, so the interval is how long a dead
+		// volunteer server can black-hole the exit in auto mode.
+		"interval": "1m",
 	})
 	if err != nil {
 		return nil, err
@@ -1471,7 +1499,14 @@ func (s *VpnGateService) restartAfterVpnGate() error {
 		logger.Warning("vpngate: core stopped for maintenance; exit applies when it starts")
 		return nil
 	}
-	return s.RestartCore()
+	if err := s.RestartCore(); err != nil {
+		return err
+	}
+	// Fresh endpoints are handshaking now; wait-and-probe them in the
+	// background so health is real by the time the operator looks, and
+	// a node that fails terminally starts its rebuild backoff at once.
+	prewarmVpnGateHealth()
+	return nil
 }
 
 func (s *VpnGateService) recordVpnGateError(refreshErr error) {
@@ -1672,6 +1707,7 @@ func vpnGateWarpFreePresent(db *gorm.DB) bool {
 // configs), the last refresh outcome, and whether the exit is actually
 // materialised.
 func (s *VpnGateService) GetVpnGatePool() (*VpnGatePoolStatus, error) {
+	StartVpnGateHealthMonitor()
 	cfg, err := s.GetVpnGateConfig()
 	if err != nil {
 		return nil, err
@@ -1720,6 +1756,7 @@ func (s *VpnGateService) GetVpnGatePool() (*VpnGatePoolStatus, error) {
 			Class:        node.Class,
 			ClassReason:  node.ClassReason,
 			Tag:          node.Tag,
+			Health:       vpnGateHealthSnapshot(node.Tag),
 		}
 	}
 	ranked := append([]model.VpnGateNode{}, nodes...)
@@ -1795,11 +1832,17 @@ func (s *VpnGateService) GetVpnGatePool() (*VpnGatePoolStatus, error) {
 	return status, nil
 }
 
-// TestVpnGate measures the exit group as the running core sees it: delay
-// against the usual generate_204 and the exit IP through exit-vpngate,
-// which is the volunteer server's address when the chain works. A failed
-// test is a result, not an error; only a missing exit group is an error.
-func (s *VpnGateService) TestVpnGate() (*VpnGateTest, error) {
+// TestVpnGate measures the exit group as the running core sees it: it
+// waits for a selected node's tunnel to finish handshaking (bounded by
+// vpnGateReadyWait, cancellable through ctx), then dials through
+// exit-vpngate for the real exit IP. It never surfaces the kernel's
+// "endpoint is not ready yet" and never calls the exit usable on
+// handshake alone. A failed test is a result, not an error; only a
+// missing exit group is an error.
+func (s *VpnGateService) TestVpnGate(ctx context.Context) (*VpnGateTest, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var exitOutbound model.Outbound
 	if err := database.GetDB().Where("tag = ?", VpnGateExitTag).Limit(1).Find(&exitOutbound).Error; err != nil {
 		return nil, err
@@ -1807,24 +1850,33 @@ func (s *VpnGateService) TestVpnGate() (*VpnGateTest, error) {
 	if exitOutbound.Tag != VpnGateExitTag {
 		return nil, common.NewError("no VPN Gate exit group yet; enable the pool, configure warp-free and refresh first")
 	}
-	test := &VpnGateTest{TestedAt: time.Now()}
-	delay := s.CheckOutboundDelay(VpnGateExitTag, "")
-	if corePtr == nil {
+	test := &VpnGateTest{TestedAt: time.Now(), Category: VpnGateTestError}
+	probe := vpnGateCore()
+	switch {
+	case probe == nil || !probe.IsRunning():
 		test.Error = "core not running"
-	} else {
-		exit := corePtr.CheckExitIP(VpnGateExitTag)
-		test.ExitIP = exit.IP
-		test.DelayMs = delay.Delay
-		if test.DelayMs == 0 {
-			test.DelayMs = exit.Delay
+	case exitOutbound.Type == "block":
+		test.Error = "no VPN Gate node is selected; the exit is block (fail-closed)"
+	default:
+		status, err := s.GetVpnGatePool()
+		if err != nil {
+			return nil, err
 		}
-		switch {
-		case exit.OK && delay.OK:
+		if waitErr := waitAnyVpnGateReady(ctx, status.Selected); waitErr != nil {
+			test.Category = waitErr.category
+			test.Error = waitErr.message
+			break
+		}
+		exit := probe.CheckExitIPContext(ctx, VpnGateExitTag, vpnGateProbeTimeout)
+		test.ExitIP = exit.IP
+		test.DelayMs = exit.Delay
+		test.LatencyMs = int(exit.Delay)
+		if exit.OK {
 			test.OK = true
-		case !exit.OK:
+			test.Category = VpnGateTestOK
+		} else {
+			test.Category = classifyVpnGateFailure(exit.Error)
 			test.Error = exit.Error
-		default:
-			test.Error = delay.Error
 		}
 	}
 	vpnGateTestMu.Lock()
@@ -1834,23 +1886,93 @@ func (s *VpnGateService) TestVpnGate() (*VpnGateTest, error) {
 	return test, nil
 }
 
+type vpnGateWaitFailure struct {
+	category string
+	message  string
+}
+
+// waitAnyVpnGateReady waits until one selected node's tunnel is ready.
+// All-terminal reports the first terminal reason as auth_failed (or its
+// classified category); a wait that expires with nodes still connecting
+// is a timeout, not a dead node: the supervisor keeps retrying.
+func waitAnyVpnGateReady(ctx context.Context, selected []VpnGateSelectedNode) *vpnGateWaitFailure {
+	probe := vpnGateCore()
+	if probe == nil || len(selected) == 0 {
+		return &vpnGateWaitFailure{VpnGateTestError, "no selected VPN Gate node to wait for"}
+	}
+	type outcome struct {
+		status core.EndpointStatus
+		err    error
+	}
+	outcomes := make(chan outcome, len(selected))
+	waitCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	for _, node := range selected {
+		go func(tag string) {
+			status, err := probe.WaitEndpointReady(waitCtx, tag, vpnGateReadyWait)
+			outcomes <- outcome{status, err}
+		}(node.Tag)
+	}
+	var terminal *core.EndpointTerminalError
+	timedOut := false
+	for range selected {
+		outcome := <-outcomes
+		if outcome.err == nil && outcome.status.Ready() {
+			return nil
+		}
+		var term *core.EndpointTerminalError
+		switch {
+		case errors.As(outcome.err, &term):
+			if terminal == nil {
+				terminal = term
+			}
+		case errors.Is(outcome.err, core.ErrEndpointWaitTimeout):
+			timedOut = true
+		}
+	}
+	if ctx.Err() != nil {
+		return &vpnGateWaitFailure{VpnGateTestError, ctx.Err().Error()}
+	}
+	if timedOut {
+		return &vpnGateWaitFailure{VpnGateTestTimeout,
+			"still connecting after " + vpnGateReadyWait.String() +
+				" (handshake/authentication not completing; the node may be down, full, or refusing the login)"}
+	}
+	if terminal != nil {
+		category := classifyVpnGateFailure(terminal.Reason)
+		if category == VpnGateTestError {
+			category = VpnGateTestAuthFailed
+		}
+		return &vpnGateWaitFailure{category, terminal.Reason}
+	}
+	return &vpnGateWaitFailure{VpnGateTestError, "no selected endpoint is in the running core; refresh the pool"}
+}
+
 // VpnGateNodeTest is one selected node's real dial result. The pool
 // table's ping column is the official list's value measured by VPN Gate,
 // not by this server, so a node can show a fine ping and still refuse
-// the OpenVPN handshake through WARP; this test dials through the node's
-// own endpoint tag and reports the exit IP it actually reaches.
+// the OpenVPN handshake through WARP; this test waits for the node's
+// tunnel, dials through its own endpoint tag and reports the exit IP it
+// actually reaches, classified ok/timeout/auth_failed/unreachable/error.
 type VpnGateNodeTest struct {
-	Tag     string `json:"tag"`
-	OK      bool   `json:"ok"`
-	ExitIP  string `json:"exit_ip,omitempty"`
-	DelayMs uint16 `json:"delay_ms,omitempty"`
-	Error   string `json:"error,omitempty"`
+	ID        string `json:"id"`
+	Tag       string `json:"tag"`
+	OK        bool   `json:"ok"`
+	Category  string `json:"category"`
+	ExitIP    string `json:"exit_ip"`
+	DelayMs   uint16 `json:"delay_ms,omitempty"`
+	LatencyMs int    `json:"latency_ms"`
+	Error     string `json:"error"`
 }
 
-// TestVpnGateNodes dials through every selected node's endpoint tag in
-// parallel and reports per-node results. A failed node is a result, not
-// an error; only a missing pool is an error.
-func (s *VpnGateService) TestVpnGateNodes() ([]VpnGateNodeTest, error) {
+// TestVpnGateNodes tests every selected node in parallel: wait for its
+// tunnel (up to vpnGateReadyWait, cancellable through ctx), then dial
+// for the real exit IP. A failed node is a result, not an error; only a
+// missing pool is an error.
+func (s *VpnGateService) TestVpnGateNodes(ctx context.Context) ([]VpnGateNodeTest, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	status, err := s.GetVpnGatePool()
 	if err != nil {
 		return nil, err
@@ -1859,22 +1981,10 @@ func (s *VpnGateService) TestVpnGateNodes() ([]VpnGateNodeTest, error) {
 	var wg sync.WaitGroup
 	for i, node := range status.Selected {
 		wg.Add(1)
-		go func(i int, tag string) {
+		go func(i int, node VpnGateSelectedNode) {
 			defer wg.Done()
-			result := VpnGateNodeTest{Tag: tag}
-			if tag == "" {
-				result.Error = "node not materialised; enable the pool, configure warp-free and refresh first"
-			} else if corePtr == nil {
-				result.Error = "core not running"
-			} else {
-				exit := corePtr.CheckExitIP(tag)
-				result.OK = exit.OK
-				result.ExitIP = exit.IP
-				result.DelayMs = exit.Delay
-				result.Error = exit.Error
-			}
-			results[i] = result
-		}(i, node.Tag)
+			results[i] = testVpnGateNode(ctx, node)
+		}(i, node)
 	}
 	wg.Wait()
 	return results, nil

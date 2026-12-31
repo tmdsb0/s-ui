@@ -42,6 +42,13 @@ func (c *Core) CheckExitIP(tag string) (result ExitIPResult) {
 // CheckExitIPTimeout is CheckExitIP with a caller-chosen bound, for the
 // WARP endpoint scan probing many temporary tunnels.
 func (c *Core) CheckExitIPTimeout(tag string, timeout time.Duration) (result ExitIPResult) {
+	return c.CheckExitIPContext(context.Background(), tag, timeout)
+}
+
+// CheckExitIPContext is CheckExitIPTimeout with a caller context, so a
+// test the operator abandoned (or a health probe superseded by a core
+// restart) stops dialling instead of running to its timeout.
+func (c *Core) CheckExitIPContext(ctx context.Context, tag string, timeout time.Duration) (result ExitIPResult) {
 	box, err := c.running()
 	if err != nil {
 		result.Error = "core not running"
@@ -53,8 +60,12 @@ func (c *Core) CheckExitIPTimeout(tag string, timeout time.Duration) (result Exi
 		return result
 	}
 
-	ctx, cancel := context.WithTimeout(box.scope.Context(), timeout)
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	// The box scope still bounds the dial: a core restart ends the
+	// probe rather than leaving it dialling through a dead box.
+	stop := context.AfterFunc(box.scope.Context(), cancel)
+	defer stop()
 
 	start := time.Now()
 	// The first dial through a warp/masque free node may wait for the

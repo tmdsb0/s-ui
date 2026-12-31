@@ -383,6 +383,34 @@ func TestVpnGateEndpointAndGroup(t *testing.T) {
 	if options["mtu"] != float64(1400) || options["mss_fix"] != float64(1360) {
 		t.Fatalf("mtu/mss_fix = %v/%v", options["mtu"], options["mss_fix"])
 	}
+	// auth_retry nointeract: the kernel default "none" makes the first
+	// AUTH_FAILED terminal and the endpoint dead until a core restart.
+	if options["auth_retry"] != "nointeract" {
+		t.Fatalf("auth_retry = %v, want nointeract", options["auth_retry"])
+	}
+	// A pushed tun-mtu must not override the local cap (servers push
+	// 1500, which black-holes large packets inside the WARP tunnel).
+	pullFilters, _ := options["pull_filters"].([]interface{})
+	if len(pullFilters) != 1 {
+		t.Fatalf("pull_filters = %v", options["pull_filters"])
+	}
+	if filter, _ := pullFilters[0].(map[string]interface{}); filter["action"] != "ignore" ||
+		filter["text"] != "tun-mtu" {
+		t.Fatalf("pull_filters[0] = %v", pullFilters[0])
+	}
+	// A config tun-mtu above the cap is capped, not kept.
+	node.OpenVPNConfig = vpnGateTestConfig(t, "203.0.113.12", "tun-mtu 1500\n")
+	endpoint, err = vpnGateEndpoint(node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	options = nil
+	if err := json.Unmarshal(endpoint.Options, &options); err != nil {
+		t.Fatal(err)
+	}
+	if options["mtu"] != float64(1400) {
+		t.Fatalf("mtu with tun-mtu 1500 = %v, want capped 1400", options["mtu"])
+	}
 
 	// With auth-user-pass enabled the public vpn/vpn credentials are set.
 	node.OpenVPNConfig = vpnGateTestConfig(t, "203.0.113.12", "auth-user-pass\n")
