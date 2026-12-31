@@ -40,6 +40,10 @@ func schema() []table {
 		// Who is signed in to this panel right now is not configuration. A
 		// backup leaves it out, and a restore carries the live rows over
 		// instead (see importDB).
+		{"inbound_exits", &model.InboundExit{}, copyRows[model.InboundExit]},
+		// The VPN Gate pool is a refreshable cache of a public list, config
+		// text included; a backup has no use for it.
+		{"vpn_gate_nodes", &model.VpnGateNode{}, nil},
 		{"sessions", &model.Session{}, nil},
 	}
 }

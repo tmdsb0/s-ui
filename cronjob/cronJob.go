@@ -57,6 +57,10 @@ func (c *CronJob) Start(loc *time.Location, trafficAge int, statsBucketSeconds i
 	addJob("@every 5s", NewCheckCoreJob(), "core watchdog")
 	// database WAL checkpoint
 	addJob("@every 10m", NewWALCheckpointJob(), "WAL checkpoint")
+	// VPN Gate exit pool refresh. Polled hourly; the job itself decides
+	// whether the pool is enabled and due, so the configured interval
+	// applies without a restart.
+	addJob("@every 1h", NewVpnGateJob(), "VPN Gate pool refresh")
 
 	c.cron.Start()
 	return nil
