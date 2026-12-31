@@ -1,0 +1,214 @@
+# MVP build for the free-node/exit panel: linux/amd64 + linux/arm64 tarballs.
+#
+# Separate from release.yml on purpose. That pipeline builds the naive/cronet
+# targets for seven platforms and publishes to a GitHub Release; this one only
+# builds the two Linux targets the panel is deployed on, with the test tag
+# profile (no naive/cronet, but with_wireguard + with_masque for the free
+# nodes), and leaves the tarballs as workflow artifacts. Nothing here creates
+# a release or writes to the repository.
+#
+# NOTE: Actions are disabled by default on a fresh fork. This workflow does
+# nothing until someone enables Actions in the fork's settings (Actions tab >
+# "I understand my workflows, go ahead and enable them"). Enabling it also
+# arms the inherited release.yml/docker.yml/test.yml triggers.
+
+name: Build s-ui (linux amd64/arm64)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - dev/free-node-exit
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Frontend is built with Node 24 (verified locally with 24.22.1).
+  NODE_VERSION: "24"
+
+jobs:
+  frontend:
+    name: build-frontend
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository (with frontend submodule)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        run: npm ci
+        working-directory: frontend
+
+      - name: Build frontend
+        run: npm run build
+        working-directory: frontend
+
+      # Handed to the build jobs, which copy it into web/html the way
+      # build.sh does (rm -fr web/html/* && cp -R frontend/dist/* web/html/).
+      - name: Upload frontend dist
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: frontend-dist
+          path: frontend/dist/
+          retention-days: 7
+          if-no-files-found: error
+
+  build:
+    name: build-linux-${{ matrix.arch }}
+    needs: frontend
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Native runners for both targets: CGO (go-sqlite3) needs a C
+          # compiler for the target, and a native gcc/musl-gcc per arch is
+          # more reliable than cross gcc-aarch64-linux-gnu. ubuntu-24.04-arm
+          # is a standard GitHub-hosted label, free on public repositories.
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      # No submodules: the frontend arrives as the dist artifact below.
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # web/html is gitignored build output; clear any stale copy so the
+      # embedded UI is exactly this run's frontend, as build.sh does.
+      - name: Clear stale web/html
+        run: rm -rf web/html
+
+      - name: Download frontend dist into web/html
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: frontend-dist
+          path: web/html
+
+      # go.mod declares go 1.27.5; setup-go reads it from there so the
+      # toolchain cannot drift from the module. Built-in caching keys on
+      # go.sum.
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: go.sum
+
+      # Static musl linking, the same approach as release.yml, so the
+      # tarball runs on any Linux of that arch regardless of the host glibc
+      # version. CGO must stay on: go-sqlite3 is a stub without it and the
+      # panel exits on startup.
+      - name: Install musl toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+
+      - name: Build s-ui
+        env:
+          CGO_ENABLED: "1"
+          GOOS: linux
+          GOARCH: ${{ matrix.arch }}
+          CC: musl-gcc
+        run: |
+          set -e
+          . ./build-tags.sh
+          # test profile: BASE_TAGS (incl. with_wireguard,with_masque) +
+          # linkname tags, no naive/cronet. ldflags_for adds -checklinkname=0,
+          # which the linkname tags require.
+          TAGS=$(tags_for test)
+          LDFLAGS=$(ldflags_for test)
+          echo "tags: $TAGS"
+          go build -trimpath \
+            -ldflags "$LDFLAGS -linkmode external -extldflags '-static'" \
+            -tags "$TAGS" \
+            -o sui main.go
+
+      # Native runner, so the binary can be smoke-tested here: -v must run
+      # and must report the extended core that go.mod's replace links in,
+      # and the binary must not be dynamically linked.
+      - name: Verify binary
+        run: |
+          set -e
+          file sui
+          ./sui -v
+          go version -m sui | grep 'github.com/sagernet/sing-box'
+          go version -m sui | grep -q 'sing-box-extended'
+          if ldd sui 2>&1 | grep -q '=>'; then
+            echo "sui is dynamically linked; expected a static musl binary" >&2
+            exit 1
+          fi
+          echo "Static binary confirmed"
+
+      # Same layout as release.yml's Linux tarball: s-ui/{sui,s-ui.service,
+      # s-ui.sh}, which is what install.sh extracts.
+      - name: Package
+        run: |
+          set -e
+          mkdir -p dist/s-ui
+          cp sui s-ui.service s-ui.sh dist/s-ui/
+          chmod +x dist/s-ui/sui dist/s-ui/s-ui.sh
+          tar -czf "s-ui-linux-${{ matrix.arch }}.tar.gz" -C dist s-ui
+          tar -tzf "s-ui-linux-${{ matrix.arch }}.tar.gz"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: s-ui-linux-${{ matrix.arch }}
+          path: s-ui-linux-${{ matrix.arch }}.tar.gz
+          retention-days: 30
+          if-no-files-found: error
+
+  # One SHA256SUMS over both tarballs, generated only once both arches have
+  # built, mirroring release.yml's publish job. install.sh verifies against
+  # this file when it is published alongside the tarballs.
+  package:
+    name: package
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: s-ui-linux-*
+          merge-multiple: true
+          path: dist
+
+      - name: Generate SHA256SUMS
+        run: |
+          set -e
+          cd dist
+          ls -l
+          sha256sum s-ui-linux-amd64.tar.gz s-ui-linux-arm64.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+          sha256sum -c SHA256SUMS
+
+      - name: Upload packages
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: s-ui-packages
+          path: |
+            dist/s-ui-linux-amd64.tar.gz
+            dist/s-ui-linux-arm64.tar.gz
+            dist/SHA256SUMS
+          retention-days: 30
+          if-no-files-found: error
