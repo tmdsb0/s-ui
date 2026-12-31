@@ -69,7 +69,7 @@ func findSessionCookie(t *testing.T, resp *http.Response) *http.Cookie {
 }
 
 // The panel has to work on plain HTTP and on HTTPS, so the login path is walked
-// in both. InitDB seeds admin/admin.
+// in both. TestMain pins the seeded admin password to admin.
 func TestLoginIssuesAUsableCookieInBothModes(t *testing.T) {
 	testCases := []struct {
 		name       string

@@ -14,6 +14,9 @@ import (
 // stub reports that naive is absent); an uninitialised logger is a nil pointer
 // and panics. core/main_test.go does the same for the same reason.
 func TestMain(m *testing.M) {
+	// A fresh database seeds a random admin password; pin it so tests can
+	// log in as admin/admin. Production never sets this.
+	os.Setenv("SUI_ADMIN_PASSWORD", "admin")
 	logger.InitLogger(logging.ERROR)
 	os.Exit(m.Run())
 }

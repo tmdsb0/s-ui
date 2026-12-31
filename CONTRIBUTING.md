@@ -33,7 +33,7 @@ Please be respectful and constructive when interacting with maintainers and othe
 ### Clone and Submodules
 
 ```bash
-git clone https://github.com/alireza0/s-ui
+git clone https://github.com/tmdsb0/s-ui
 cd s-ui
 git submodule update --init --recursive
 ```
@@ -57,7 +57,7 @@ The **frontend** lives in a submodule. If you only work on the backend, you can 
    SUI_DB_FOLDER=db SUI_DEBUG=true ./sui
    ```
 
-   Default panel: **http://localhost:2095/app/** (user: `admin`, password: `admin` — change in production).
+   Default panel: **http://localhost:2095/app/** (user: `admin`; the first start generates a random password and prints it once — or pin `SUI_ADMIN_PASSWORD` before first start).
 
 ### Full Stack (Backend + Frontend)
 
@@ -116,7 +116,7 @@ documents the per-platform deltas (Windows and Docker swap `with_musl` for `with
 ### Docker (optional)
 
 ```bash
-git clone https://github.com/alireza0/s-ui
+git clone https://github.com/tmdsb0/s-ui
 cd s-ui
 git submodule update --init --recursive
 docker build -t s-ui .
@@ -224,7 +224,7 @@ go vet ./...
 
 ## Features That Need Help
 
-Community help is especially valuable in these areas. Check the [Issues](https://github.com/alireza0/s-ui/issues) for current tasks and ideas.
+Community help is especially valuable in these areas. Check the [Issues](https://github.com/tmdsb0/s-ui/issues) for current tasks and ideas.
 
 ### High-Value Areas
 

@@ -90,7 +90,7 @@ before_show_menu() {
 # latest_tag prints the newest published release tag, resolved the same
 # way install.sh resolves it.
 latest_tag() {
-    curl -Ls "https://api.github.com/repos/alireza0/s-ui/releases/latest" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/'
+    curl -Ls "https://api.github.com/repos/tmdsb0/s-ui/releases/latest" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/'
 }
 
 # run_installer runs install.sh taken from a release tag, never from the
@@ -112,7 +112,7 @@ run_installer() {
         return 1
     fi
     installer=$(mktemp)
-    if ! curl -fLs -o "$installer" "https://raw.githubusercontent.com/alireza0/s-ui/${tag}/install.sh" || [[ ! -s "$installer" ]] || ! bash -n "$installer"; then
+    if ! curl -fLs -o "$installer" "https://raw.githubusercontent.com/tmdsb0/s-ui/${tag}/install.sh" || [[ ! -s "$installer" ]] || ! bash -n "$installer"; then
         rm -f "$installer"
         LOGE "Failed to download the installer for ${tag}, Please check whether the machine can connect Github"
         return 1
@@ -193,8 +193,8 @@ uninstall() {
 }
 
 reset_admin() {
-    echo "It is not recommended to set admin's credentials to default!"
-    confirm "Are you sure you want to reset admin's credentials to default ?" "n"
+    echo "This resets the first admin account to the username \"admin\" with a new password you choose."
+    confirm "Are you sure you want to reset admin's credentials ?" "n"
     if [[ $? == 0 ]]; then
         /usr/local/s-ui/sui admin -reset
     fi
@@ -379,7 +379,7 @@ update_shell() {
         return 0
     fi
     tmp=$(mktemp /usr/bin/.s-ui.XXXXXX)
-    if ! wget -q -O "$tmp" "https://github.com/alireza0/s-ui/raw/${tag}/s-ui.sh" || ! bash -n "$tmp"; then
+    if ! wget -q -O "$tmp" "https://raw.githubusercontent.com/tmdsb0/s-ui/${tag}/s-ui.sh" || ! bash -n "$tmp"; then
         rm -f "$tmp"
         echo ""
         LOGE "Failed to download script, Please check whether the machine can connect Github"
@@ -571,16 +571,16 @@ enable_bbr() {
 }
 
 install_acme() {
-    cd ~
-    LOGI "install acme..."
-    curl https://get.acme.sh | sh
-    if [ $? -ne 0 ]; then
-        LOGE "install acme failed"
-        return 1
-    else
-        LOGI "install acme succeed"
-    fi
-    return 0
+    # Deliberately no automatic install: piping a remote script into a root
+    # shell runs whatever that server answers with, unverified. The panel
+    # can issue certificates itself (ACME in the TLS settings); an operator
+    # who wants acme.sh installs it by hand, after checking what they
+    # downloaded, and this menu then uses it.
+    LOGE "acme.sh is not installed, and this script will not download and run it for you."
+    echo "Use the panel's built-in ACME (TLS settings), or install acme.sh yourself"
+    echo "from https://github.com/acmesh-official/acme.sh after verifying the"
+    echo "download, then run this menu again."
+    return 1
 }
 
 # secure_cert_files makes a certificate directory readable by its owner only.
@@ -621,7 +621,7 @@ ssl_cert_issue_main() {
 
 ssl_cert_issue() {
     if ! command -v ~/.acme.sh/acme.sh &>/dev/null; then
-        echo "acme.sh could not be found. we will install it"
+        echo "acme.sh could not be found."
         install_acme
         if [ $? -ne 0 ]; then
             LOGE "install acme failed, please check logs"
@@ -710,7 +710,8 @@ ssl_cert_issue() {
         LOGI "install certs succeed,enable auto renew..."
     fi
 
-    ~/.acme.sh/acme.sh --upgrade --auto-upgrade
+    # No --auto-upgrade: acme.sh would replace itself from the network
+    # unverified. Renewal of the certificate itself is unaffected.
     if [ $? -ne 0 ]; then
         LOGE "auto renew failed, certs details:"
         ls -lah cert/*
@@ -753,7 +754,7 @@ ssl_cert_issue_CF() {
             confirm "Confirmed?[y/n]" "y"
             if [ $? -eq 0 ]; then
                 if ! command -v ~/.acme.sh/acme.sh &>/dev/null; then
-                    echo "acme.sh could not be found. Installing..."
+                    echo "acme.sh could not be found."
                     install_acme
                     if [ $? -ne 0 ]; then
                         LOGE "Install acme failed, please check logs"
@@ -859,7 +860,7 @@ ssl_cert_issue_CF() {
                     LOGI "Certificate installed Successfully, Turning on automatic updates..."
                 fi
 
-                ~/.acme.sh/acme.sh --upgrade --auto-upgrade
+                # No --auto-upgrade: see ssl_cert_issue.
                 if [ $? -ne 0 ]; then
                     LOGE "Auto update setup failed, script exiting..."
                     exit 1
@@ -967,7 +968,7 @@ show_menu() {
   ${green}3.${plain} Custom Version
   ${green}4.${plain} Uninstall
 ————————————————————————————————
-  ${green}5.${plain} Reset admin credentials to default
+  ${green}5.${plain} Reset admin credentials
   ${green}6.${plain} Set admin credentials
   ${green}7.${plain} View admin credentials
 ————————————————————————————————

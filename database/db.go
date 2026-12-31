@@ -10,6 +10,8 @@ import (
 
 	"github.com/alireza0/s-ui/config"
 	"github.com/alireza0/s-ui/database/model"
+	"github.com/alireza0/s-ui/util"
+	"github.com/alireza0/s-ui/util/common"
 
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
@@ -18,18 +20,50 @@ import (
 
 var db *gorm.DB
 
+// initUser seeds the first admin account on an empty users table. There is
+// no known default password: SUI_ADMIN_USERNAME / SUI_ADMIN_PASSWORD may pin
+// the initial credentials (install.sh and container provisioning use this),
+// otherwise a random password is generated and printed once to stderr, where
+// the systemd journal, docker logs and a manual run all show it. The stored
+// value is a bcrypt hash from the start. An existing account is never
+// touched, so upgrades keep their credentials.
 func initUser() error {
 	var count int64
 	err := db.Model(&model.User{}).Count(&count).Error
 	if err != nil {
 		return err
 	}
-	if count == 0 {
-		user := &model.User{
-			Username: "admin",
-			Password: "admin",
+	if count != 0 {
+		return nil
+	}
+	username := os.Getenv("SUI_ADMIN_USERNAME")
+	if username == "" {
+		username = "admin"
+	}
+	password := os.Getenv("SUI_ADMIN_PASSWORD")
+	generated := password == ""
+	if generated {
+		password, err = common.RandomPassword(20)
+		if err != nil {
+			return err
 		}
-		return db.Create(user).Error
+	}
+	hashed, err := util.HashPassword(password)
+	if err != nil {
+		return err
+	}
+	if err := db.Create(&model.User{Username: username, Password: hashed}).Error; err != nil {
+		return err
+	}
+	if generated {
+		log.Printf("==================================================")
+		log.Printf("initial admin account created (shown once, save it now):")
+		log.Printf("  username: %s", username)
+		log.Printf("  password: %s", password)
+		log.Printf("change it after first login, or reset it with: sui admin -reset")
+		log.Printf("==================================================")
+	} else {
+		log.Printf("initial admin account created: username %s (password from SUI_ADMIN_PASSWORD)", username)
 	}
 	return nil
 }

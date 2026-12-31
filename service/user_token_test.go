@@ -28,7 +28,8 @@ func TestAddTokenUnknownUser(t *testing.T) {
 	tokenTestDB(t)
 	s := &UserService{}
 
-	// A fresh database has admin/admin; after the rename nobody is called admin.
+	// TestMain pins the seeded password, so a fresh database has admin/admin;
+	// after the rename nobody is called admin.
 	if err := s.ChangePass("admin", "admin", "boss", "Str0ngPassw0rd"); err != nil {
 		t.Fatal(err)
 	}

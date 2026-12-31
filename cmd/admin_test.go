@@ -7,8 +7,8 @@ import (
 )
 
 // The CLI never initialises the logger, so a password check that logged from
-// inside the service panicked on a nil logger: `s-ui admin -reset -yes` sets
-// "admin", which is weak, and took the process down.
+// inside the service panicked on a nil logger: setting a weak password such
+// as "weak" below took the process down.
 func TestAdminCommandsWithWeakPasswordsDoNotPanic(t *testing.T) {
 	t.Setenv("SUI_DB_FOLDER", t.TempDir())
 	resetAdmin(true)

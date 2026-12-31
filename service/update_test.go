@@ -5,8 +5,20 @@ import (
 	"compress/gzip"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
+
+// The panel must only ever check and download releases from the fork: an
+// update replaces the root-running binary, so pointing at upstream would
+// hand that to the upstream account.
+func TestUpdateURLsPointAtFork(t *testing.T) {
+	for _, url := range []string{latestReleaseURL, releaseDownloadURL} {
+		if !strings.Contains(url, "tmdsb0/s-ui") || strings.Contains(url, "alireza0") {
+			t.Errorf("update URL %q does not point at the fork", url)
+		}
+	}
+}
 
 func TestIsNewerVersion(t *testing.T) {
 	cases := []struct {
@@ -98,7 +110,7 @@ func TestReleaseTagPattern(t *testing.T) {
 
 // The in-panel update used to overwrite s-ui.service whatever was in it. An
 // operator's Environment=SUI_DB_FOLDER line went with it, and the panel came
-// back on a new database beside the binary that accepts the default admin.
+// back on a new database beside the binary, losing every account.
 func TestRefreshUnitKeepsAnEditedUnit(t *testing.T) {
 	const old = "[Service]\nExecStart=/usr/local/s-ui/sui\n"
 	const next = "[Service]\nExecStart=/usr/local/s-ui/sui\nLimitNOFILE=1048576\n"

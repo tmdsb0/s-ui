@@ -39,6 +39,25 @@ func Random(n int) string {
 	return string(result)
 }
 
+// RandomPassword returns an n-character password from crypto/rand. Unlike
+// Random it never falls back to math/rand: a predictable initial or reset
+// password is worse than failing, so the caller gets the error instead.
+func RandomPassword(n int) (string, error) {
+	if n <= 0 {
+		return "", NewError("password length must be positive")
+	}
+	result := make([]rune, n)
+	maxBig := big.NewInt(int64(len(allSeq)))
+	for i := 0; i < n; i++ {
+		num, err := crand.Int(crand.Reader, maxBig)
+		if err != nil {
+			return "", err
+		}
+		result[i] = allSeq[int(num.Int64())]
+	}
+	return string(result), nil
+}
+
 func RandomInt(n int) int {
 	if n <= 0 {
 		return 0

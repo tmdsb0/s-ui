@@ -10,6 +10,7 @@ import (
 	"github.com/alireza0/s-ui/config"
 	"github.com/alireza0/s-ui/database"
 	"github.com/alireza0/s-ui/service"
+	"github.com/alireza0/s-ui/util/common"
 
 	"golang.org/x/term"
 )
@@ -31,10 +32,19 @@ func confirm(prompt string) bool {
 // resetAdmin resets the first admin account to the username "admin".
 //
 // Interactively it confirms, then asks for the new password twice without
-// echoing it. -yes skips all of that and resets to admin/admin, the historical
-// scripted behaviour, so a script that needs the default still gets it.
+// echoing it. -yes skips the prompts for scripts, but it no longer resets to
+// a known default: it generates a random password and prints it, so the
+// caller that asked for the reset is the one who learns it.
 func resetAdmin(assumeYes bool) {
-	newPassword := "admin"
+	var newPassword string
+	if assumeYes {
+		password, err := common.RandomPassword(20)
+		if err != nil {
+			fmt.Println("reset admin credentials failed:", err)
+			return
+		}
+		newPassword = password
+	}
 
 	if !assumeYes {
 		if !term.IsTerminal(int(os.Stdin.Fd())) {
@@ -69,7 +79,9 @@ func resetAdmin(assumeYes bool) {
 
 	if assumeYes {
 		fmt.Println("reset admin credentials success")
-		fmt.Println("Change them now: s-ui admin -username <user> -password <pass>")
+		fmt.Println("\tUsername:\t admin")
+		fmt.Println("\tPassword:\t", newPassword)
+		fmt.Println("Save it now; it is not recoverable. Change it with: s-ui admin -username <user> -password <pass>")
 		return
 	}
 	fmt.Println("reset admin credentials success: username \"admin\" with the new password")

@@ -22,7 +22,7 @@ WORKDIR /src
 # The scanner clones without submodules, and .dockerignore keeps .git out of the
 # build context, so the submodule cannot be initialised here: clone the frontend's main.
 RUN rm -rf frontend \
-    && git clone --depth 1 https://github.com/alireza0/s-ui-frontend frontend
+    && git clone --depth 1 https://github.com/tmdsb0/s-ui-frontend frontend
 
 # Frontend: install, build, and place the bundle where web/web.go embeds it.
 RUN cd frontend && npm ci && npm run build \

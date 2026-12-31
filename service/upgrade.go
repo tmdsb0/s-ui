@@ -26,7 +26,7 @@ import (
 )
 
 const (
-	releaseDownloadURL = "https://github.com/alireza0/s-ui/releases/download/"
+	releaseDownloadURL = "https://github.com/tmdsb0/s-ui/releases/download/"
 	// The unit install.sh writes. Upgrading in place only makes sense for the
 	// installation that unit runs; anything else was set up by hand.
 	systemdUnit = "s-ui.service"
@@ -154,6 +154,9 @@ func (s *UpdateService) upgradeTo(tag string) error {
 
 	archiveName := "s-ui-linux-" + arch + ".tar.gz"
 	base := releaseDownloadURL + tag + "/"
+	// Verification is mandatory: no SHA256SUMS, no entry for this archive,
+	// or a mismatch all refuse the upgrade rather than installing an
+	// unverified binary as root.
 	sums, err := downloadText(base + "SHA256SUMS")
 	if err != nil {
 		return common.NewError("unable to fetch checksums: ", err)
