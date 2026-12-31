@@ -1,7 +1,10 @@
 package api
 
 import (
+	"context"
 	"net/http"
+	"strconv"
+	"strings"
 
 	"github.com/alireza0/s-ui/middleware"
 	"github.com/alireza0/s-ui/service"
@@ -82,6 +85,15 @@ func (a *APIHandler) postHandler(c *gin.Context) {
 		a.registerWarp(c)
 	case "setFreeNodeMode":
 		a.setFreeNodeMode(c)
+	case "setInboundExit":
+		a.setInboundExit(c)
+	case "refreshVpnGate":
+		a.refreshVpnGate(c)
+	case "setVpnGateConfig":
+		a.setVpnGateConfig(c)
+	case "testVpnGate":
+		// POST for the same reason as testFreeNode: it dials out.
+		a.testVpnGate(c)
 	case "testFreeNode":
 		// POST, not GET like checkOutbound: it makes the server dial out
 		// through the free node, so it gets the same SameOrigin treatment
@@ -135,6 +147,10 @@ func (a *APIHandler) getHandler(c *gin.Context) {
 		a.ApiService.GetSingboxConfig(c)
 	case "getFreeNode":
 		a.getFreeNode(c)
+	case "getInboundExits":
+		a.getInboundExits(c)
+	case "getVpnGatePool":
+		a.getVpnGatePool(c)
 	case "checkOutbound":
 		// SameOrigin passes this because it is a GET, yet it is no read: the
 		// server connects to the address given in the query. Unchecked, any
@@ -177,6 +193,86 @@ func (a *APIHandler) setFreeNodeMode(c *gin.Context) {
 	}
 	status, err := (&service.FreeNodeService{}).SetFreeNodeMode(mode)
 	jsonObj(c, status, err)
+}
+
+// The inbound-exit actions are session-authenticated like the free-node
+// ones. setInboundExit is a POST because it stores the mapping and restarts
+// the core; exit "" or "default" clears the mapping back to default routing.
+
+func (a *APIHandler) getInboundExits(c *gin.Context) {
+	exits, err := (&service.InboundExitService{}).GetInboundExits()
+	jsonObj(c, exits, err)
+}
+
+func (a *APIHandler) setInboundExit(c *gin.Context) {
+	exits, err := (&service.InboundExitService{}).SetInboundExit(c.PostForm("inbound"), c.PostForm("exit"))
+	jsonObj(c, exits, err)
+}
+
+// The VPN Gate actions are session-authenticated like the free-node ones.
+// refreshVpnGate and setVpnGateConfig fetch the public node list and may
+// restart the core, so they are POSTs; the pool status is a plain read and
+// never carries node configuration text.
+
+func (a *APIHandler) getVpnGatePool(c *gin.Context) {
+	status, err := (&service.VpnGateService{}).GetVpnGatePool()
+	jsonObj(c, status, err)
+}
+
+func (a *APIHandler) refreshVpnGate(c *gin.Context) {
+	status, err := (&service.VpnGateService{}).RefreshVpnGate(context.Background())
+	jsonObj(c, status, err)
+}
+
+// setVpnGateConfig stores the pool configuration and refreshes right away so
+// the new selection (or the block group a disable leaves behind) takes
+// effect without waiting for the scheduled refresh. Form fields: enabled,
+// countries (comma-separated codes, empty for all), limit, refresh_hours.
+func (a *APIHandler) setVpnGateConfig(c *gin.Context) {
+	svc := &service.VpnGateService{}
+	cfg, err := svc.GetVpnGateConfig()
+	if err != nil {
+		jsonObj(c, nil, err)
+		return
+	}
+	if value, present := c.GetPostForm("enabled"); present {
+		cfg.Enabled = value == "true" || value == "1"
+	}
+	if value, present := c.GetPostForm("countries"); present {
+		cfg.Countries = nil
+		for _, code := range strings.Split(value, ",") {
+			if code = strings.TrimSpace(code); code != "" {
+				cfg.Countries = append(cfg.Countries, code)
+			}
+		}
+	}
+	if value, present := c.GetPostForm("limit"); present {
+		limit, convErr := strconv.Atoi(value)
+		if convErr != nil {
+			jsonObj(c, nil, common.NewError("limit must be a number"))
+			return
+		}
+		cfg.Limit = limit
+	}
+	if value, present := c.GetPostForm("refresh_hours"); present {
+		hours, convErr := strconv.Atoi(value)
+		if convErr != nil {
+			jsonObj(c, nil, common.NewError("refresh_hours must be a number"))
+			return
+		}
+		cfg.RefreshHours = hours
+	}
+	if _, err := svc.SetVpnGateConfig(*cfg); err != nil {
+		jsonObj(c, nil, err)
+		return
+	}
+	status, err := svc.RefreshVpnGate(context.Background())
+	jsonObj(c, status, err)
+}
+
+func (a *APIHandler) testVpnGate(c *gin.Context) {
+	test, err := (&service.VpnGateService{}).TestVpnGate()
+	jsonObj(c, test, err)
 }
 
 func (a *APIHandler) testFreeNode(c *gin.Context) {
