@@ -86,6 +86,14 @@ func (s *ClientService) Save(tx *gorm.DB, act string, data json.RawMessage, host
 	var err error
 	var inboundIds []uint
 
+	// The names the exit-pin table knows the affected clients by, read
+	// before any of them is written: a rename carries the pin, a deletion
+	// drops it, in this same transaction (service/client_exit.go).
+	oldNames, _, err := clientExitNamesBeforeSave(tx, act, data)
+	if err != nil {
+		return nil, err
+	}
+
 	switch act {
 	case "new", "edit":
 		var client model.Client
@@ -122,6 +130,18 @@ func (s *ClientService) Save(tx *gorm.DB, act string, data json.RawMessage, host
 		if err != nil {
 			return nil, err
 		}
+		if act == "edit" {
+			err = syncClientExitOnRename(tx, oldNames[client.Id], client.Name)
+		} else {
+			var hadNodePin bool
+			hadNodePin, err = deleteClientExits(tx, []string{client.Name})
+			if err == nil && hadNodePin {
+				_, err = syncClientVpnGateEndpoints(tx)
+			}
+		}
+		if err != nil {
+			return nil, err
+		}
 	case "addbulk":
 		var clients []*model.Client
 		err = json.Unmarshal(data, &clients)
@@ -155,6 +175,17 @@ func (s *ClientService) Save(tx *gorm.DB, act string, data json.RawMessage, host
 			return nil, err
 		}
 		err = tx.Save(clients).Error
+		if err != nil {
+			return nil, err
+		}
+		names := make([]string, 0, len(clients))
+		for _, client := range clients {
+			names = append(names, client.Name)
+		}
+		hadNodePin, err := deleteClientExits(tx, names)
+		if err == nil && hadNodePin {
+			_, err = syncClientVpnGateEndpoints(tx)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -195,12 +226,18 @@ func (s *ClientService) Save(tx *gorm.DB, act string, data json.RawMessage, host
 		if err != nil {
 			return nil, err
 		}
+		for _, client := range clients {
+			if err = syncClientExitOnRename(tx, oldNames[client.Id], client.Name); err != nil {
+				return nil, err
+			}
+		}
 	case "delbulk":
 		var ids []uint
 		err = json.Unmarshal(data, &ids)
 		if err != nil {
 			return nil, err
 		}
+		names := make([]string, 0, len(ids))
 		for _, id := range ids {
 			var client model.Client
 			err = tx.Where("id = ?", id).First(&client).Error
@@ -213,8 +250,16 @@ func (s *ClientService) Save(tx *gorm.DB, act string, data json.RawMessage, host
 				return nil, err
 			}
 			inboundIds = common.UnionUintArray(inboundIds, clientInbounds)
+			names = append(names, client.Name)
 		}
 		err = tx.Where("id in ?", ids).Delete(model.Client{}).Error
+		if err != nil {
+			return nil, err
+		}
+		hadNodePin, err := deleteClientExits(tx, names)
+		if err == nil && hadNodePin {
+			_, err = syncClientVpnGateEndpoints(tx)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -234,6 +279,13 @@ func (s *ClientService) Save(tx *gorm.DB, act string, data json.RawMessage, host
 			return nil, err
 		}
 		err = tx.Where("id = ?", id).Delete(model.Client{}).Error
+		if err != nil {
+			return nil, err
+		}
+		hadNodePin, err := deleteClientExits(tx, []string{client.Name})
+		if err == nil && hadNodePin {
+			_, err = syncClientVpnGateEndpoints(tx)
+		}
 		if err != nil {
 			return nil, err
 		}

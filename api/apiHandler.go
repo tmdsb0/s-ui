@@ -87,6 +87,8 @@ func (a *APIHandler) postHandler(c *gin.Context) {
 		a.setFreeNodeMode(c)
 	case "setInboundExit":
 		a.setInboundExit(c)
+	case "setClientExit":
+		a.setClientExit(c)
 	case "refreshVpnGate":
 		a.refreshVpnGate(c)
 	case "setVpnGateConfig":
@@ -158,6 +160,8 @@ func (a *APIHandler) getHandler(c *gin.Context) {
 		a.getFreeNode(c)
 	case "getInboundExits":
 		a.getInboundExits(c)
+	case "getClientExits":
+		a.getClientExits(c)
 	case "getVpnGatePool":
 		a.getVpnGatePool(c)
 	case "checkOutbound":
@@ -215,6 +219,27 @@ func (a *APIHandler) getInboundExits(c *gin.Context) {
 
 func (a *APIHandler) setInboundExit(c *gin.Context) {
 	exits, err := (&service.InboundExitService{}).SetInboundExit(c.PostForm("inbound"), c.PostForm("exit"))
+	jsonObj(c, exits, err)
+}
+
+// The client-exit actions are session-authenticated like the inbound-exit
+// ones. setClientExit is a POST because it stores the mapping (and any
+// per-client VPN Gate endpoint) and restarts the core; form fields are
+// client (the client name, also accepted as client_name) and exit --
+// "" clears, direct/warp-free/exit-vpngate name an exit object, and
+// vpngate:<hostname>|<ip> pins one pool node.
+
+func (a *APIHandler) getClientExits(c *gin.Context) {
+	exits, err := (&service.ClientExitService{}).GetClientExits()
+	jsonObj(c, exits, err)
+}
+
+func (a *APIHandler) setClientExit(c *gin.Context) {
+	client := c.PostForm("client")
+	if client == "" {
+		client = c.PostForm("client_name")
+	}
+	exits, err := (&service.ClientExitService{}).SetClientExit(client, c.PostForm("exit"))
 	jsonObj(c, exits, err)
 }
 

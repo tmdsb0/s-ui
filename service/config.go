@@ -117,7 +117,7 @@ func (s *ConfigService) buildConfig(db *gorm.DB, routing *storedRouting, maxUser
 	if err = routing.lists.apply(&singboxConfig); err != nil {
 		return nil, err
 	}
-	if err = applyInboundExitRules(db, &singboxConfig); err != nil {
+	if err = applyExitRules(db, &singboxConfig); err != nil {
 		return nil, err
 	}
 	if err = ensureDefaultHTTPClient(&singboxConfig); err != nil {
@@ -579,7 +579,17 @@ func (s *ConfigService) Save(obj string, act string, data json.RawMessage, initU
 
 	switch obj {
 	case "clients":
-		inboundIds, err = s.ClientService.Save(tx, act, data, hostname)
+		// Renaming or deleting a client with an exit pin changes which
+		// auth_user the generated rule selects; pushing new users into
+		// the running core (below) would leave that rule naming the old
+		// name, so such a save restarts the core with the stored config.
+		var exitRestart bool
+		if _, exitRestart, err = clientExitNamesBeforeSave(tx, act, data); err == nil {
+			inboundIds, err = s.ClientService.Save(tx, act, data, hostname)
+		}
+		if err == nil && exitRestart {
+			restart = true
+		}
 		if err == nil && len(inboundIds) > 0 {
 			objs = append(objs, "inbounds")
 			pushedUsers = inboundIds

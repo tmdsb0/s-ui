@@ -41,6 +41,7 @@ func schema() []table {
 		// backup leaves it out, and a restore carries the live rows over
 		// instead (see importDB).
 		{"inbound_exits", &model.InboundExit{}, copyRows[model.InboundExit]},
+		{"client_exits", &model.ClientExit{}, copyRows[model.ClientExit]},
 		// The VPN Gate pool is a refreshable cache of a public list, config
 		// text included; a backup has no use for it.
 		{"vpn_gate_nodes", &model.VpnGateNode{}, nil},

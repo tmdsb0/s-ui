@@ -284,7 +284,13 @@ func validateVpnGateConfig(cfg *VpnGateConfig) error {
 // so a bad value means a hand-edited database, and the status should
 // still answer.
 func (s *VpnGateService) GetVpnGateConfig() (*VpnGateConfig, error) {
-	db := database.GetDB()
+	return s.vpnGateConfigFrom(database.GetDB())
+}
+
+// vpnGateConfigFrom is GetVpnGateConfig against a given handle, so a
+// transaction that is deciding materialisation reads the configuration
+// it will commit with.
+func (s *VpnGateService) vpnGateConfigFrom(db *gorm.DB) (*VpnGateConfig, error) {
 	cfg := &VpnGateConfig{
 		Countries:    []string{},
 		Limit:        vpnGateDefaultLimit,
@@ -1242,24 +1248,38 @@ func vpnGateExitOutboundMode(tags []string, manual bool) (*model.Outbound, error
 }
 
 // vpnGateManagedEndpoint reports whether an endpoint row is one refresh
-// materialised: an openvpn-client carrying the managed marker, or (for
-// rows written before the marker, or edited to drop it) an openvpn-client
-// under the vpngate- tag prefix. Anything else holding a tag refresh
-// wants is a foreign object and is refused, never overwritten.
+// materialised for the exit-vpngate group: an openvpn-client carrying the
+// managed marker, or (for rows written before the marker, or edited to
+// drop it) an openvpn-client under the vpngate- tag prefix. The marker is
+// read first so a per-client endpoint (managed "vpngate-client", see
+// service/client_exit.go), whose tag also carries the prefix, is not
+// mistaken for a group endpoint and deleted or counted as one. Anything
+// else holding a tag refresh wants is a foreign object and is refused,
+// never overwritten.
 func vpnGateManagedEndpoint(endpoint model.Endpoint) bool {
 	if endpoint.Type != "openvpn-client" {
 		return false
 	}
-	if strings.HasPrefix(endpoint.Tag, vpnGateTagPrefix) {
-		return true
+	if marker := vpnGateManagedMarker(endpoint); marker != "" {
+		return marker == "vpngate"
 	}
+	return strings.HasPrefix(endpoint.Tag, vpnGateTagPrefix)
+}
+
+// vpnGateUserManagedEndpoint reports whether an endpoint row is one a
+// per-client exit materialised for a single referenced pool node.
+func vpnGateUserManagedEndpoint(endpoint model.Endpoint) bool {
+	return endpoint.Type == "openvpn-client" && vpnGateManagedMarker(endpoint) == "vpngate-client"
+}
+
+func vpnGateManagedMarker(endpoint model.Endpoint) string {
 	var ext struct {
 		Managed string `json:"managed"`
 	}
 	if len(endpoint.Ext) > 0 && json.Unmarshal(endpoint.Ext, &ext) == nil {
-		return ext.Managed == "vpngate"
+		return ext.Managed
 	}
-	return false
+	return ""
 }
 
 // normalizeVpnGateJSON renders stored JSON canonically (map keys sorted
@@ -1281,7 +1301,9 @@ func normalizeVpnGateJSON(raw json.RawMessage) string {
 }
 
 // vpnGateMaterializationUnchanged reports whether the stored managed
-// endpoints and exit group already are exactly the desired ones.
+// endpoints -- the group's and the per-client ones, which refresh
+// materialises together -- and the exit group already are exactly the
+// desired ones.
 func vpnGateMaterializationUnchanged(endpoints []model.Endpoint, exitOutbound *model.Outbound, desired []*model.Endpoint, group *model.Outbound) bool {
 	if exitOutbound == nil || exitOutbound.Type != group.Type ||
 		normalizeVpnGateJSON(exitOutbound.Options) != normalizeVpnGateJSON(group.Options) {
@@ -1289,7 +1311,7 @@ func vpnGateMaterializationUnchanged(endpoints []model.Endpoint, exitOutbound *m
 	}
 	stored := map[string]model.Endpoint{}
 	for _, endpoint := range endpoints {
-		if vpnGateManagedEndpoint(endpoint) {
+		if vpnGateManagedEndpoint(endpoint) || vpnGateUserManagedEndpoint(endpoint) {
 			stored[endpoint.Tag] = endpoint
 		}
 	}
@@ -1482,6 +1504,20 @@ func (s *VpnGateService) storeVpnGatePool(nodes []model.VpnGateNode, cfg *VpnGat
 
 	changed := false
 	err := database.GetDB().Transaction(func(tx *gorm.DB) error {
+		// Per-client exits reference individual pool nodes; those nodes
+		// materialise alongside the group's, whatever the auto selection
+		// (countries/limit) or the manual pick chose, and a referenced
+		// node that left the pool materialises nothing -- its clients
+		// fail closed (service/client_exit.go). The two sets share the
+		// delete-and-recreate below so neither refresh path can delete
+		// the other's endpoints.
+		userDesired, err := vpnGateUserEndpoints(tx, nodes)
+		if err != nil {
+			return err
+		}
+		for _, endpoint := range userDesired {
+			newTags[endpoint.Tag] = true
+		}
 		var endpoints []model.Endpoint
 		if err := tx.Find(&endpoints).Error; err != nil {
 			return err
@@ -1496,7 +1532,7 @@ func (s *VpnGateService) storeVpnGatePool(nodes []model.VpnGateNode, cfg *VpnGat
 			if endpoint.Tag == VpnGateExitTag {
 				return common.NewErrorf("tag %s is held by a %s endpoint, not the VPN Gate exit group", VpnGateExitTag, endpoint.Type)
 			}
-			if newTags[endpoint.Tag] && !vpnGateManagedEndpoint(endpoint) {
+			if newTags[endpoint.Tag] && !vpnGateManagedEndpoint(endpoint) && !vpnGateUserManagedEndpoint(endpoint) {
 				return common.NewErrorf("tag %s is held by a %s endpoint, not a managed VPN Gate node; refusing to overwrite it", endpoint.Tag, endpoint.Type)
 			}
 		}
@@ -1525,7 +1561,7 @@ func (s *VpnGateService) storeVpnGatePool(nodes []model.VpnGateNode, cfg *VpnGat
 		}
 		deleteManaged := func() error {
 			for i := range endpoints {
-				if vpnGateManagedEndpoint(endpoints[i]) {
+				if vpnGateManagedEndpoint(endpoints[i]) || vpnGateUserManagedEndpoint(endpoints[i]) {
 					if err := tx.Delete(&endpoints[i]).Error; err != nil {
 						return err
 					}
@@ -1547,6 +1583,11 @@ func (s *VpnGateService) storeVpnGatePool(nodes []model.VpnGateNode, cfg *VpnGat
 				desired = append(desired, endpoint)
 				tags = append(tags, node.Tag)
 			}
+			// The per-client endpoints join the desired set but never
+			// the group: exit-vpngate keeps meaning the auto/manual
+			// selection, and a client's node is reached only by that
+			// client's generated rule.
+			desired = append(desired, userDesired...)
 			group, err := vpnGateExitOutboundMode(tags, sel != nil && sel.Manual)
 			if err != nil {
 				return err

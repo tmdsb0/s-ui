@@ -36,6 +36,9 @@ func seedEveryTable(t *testing.T) {
 		&model.Stats{DateTime: 1, Resource: "user", Tag: "someone", Direction: true, Traffic: 42},
 		&model.Client{Name: "someone", Enable: true, Config: json.RawMessage(`{}`), Inbounds: json.RawMessage(`[]`), Links: json.RawMessage(`[]`)},
 		&model.Changes{DateTime: 1, Actor: "admin", Key: "clients", Action: "new", Obj: json.RawMessage(`"someone"`)},
+		&model.InboundExit{InboundTag: "in-1", ExitTag: "direct"},
+		&model.ClientExit{ClientName: "someone", Exit: "direct"},
+		&model.VpnGateNode{Hostname: "vpn-example", IP: "203.0.113.1", CountryShort: "JP"},
 		&model.Session{Token: "a-session", Username: "admin", Expiry: 1},
 	}
 	for _, row := range rows {

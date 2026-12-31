@@ -216,63 +216,65 @@ type inboundExitRule struct {
 	Outbound string   `json:"outbound,omitempty"`
 }
 
-// applyInboundExitRules puts one generated rule per pin into the config's
-// route rules. It runs in buildConfig after the stored rules are in, and
-// only pins whose inbound is actually in the config get a rule: a
-// disabled inbound, or one left out for having no usable users, is not
-// listening, and a rule naming it would name nothing. A pin whose exit
-// is not among the config's outbounds/endpoints becomes a reject rule
-// (fail closed, see the file comment) -- direct is judged the same way,
-// so deleting the seeded direct outbound rejects a direct-pinned inbound
-// instead of rerouting it.
+// applyExitRules puts one generated rule per pin -- per-client pins
+// first, then per-inbound pins -- into the config's route rules, so a
+// client's exit wins over its inbound's pin. It runs in buildConfig
+// after the stored rules are in, and only inbound pins whose inbound is
+// actually in the config get a rule: a disabled inbound, or one left out
+// for having no usable users, is not listening, and a rule naming it
+// would name nothing. A pin whose exit is not among the config's
+// outbounds/endpoints becomes a reject rule (fail closed, see the file
+// comments) -- direct is judged the same way, so deleting the seeded
+// direct outbound rejects a direct-pinned inbound instead of rerouting
+// it, and a client whose VPN Gate node left the pool is rejected rather
+// than falling through to the inbound pin.
 //
 // Placement: after the leading rules that do not choose an outbound --
 // sniff, hijack-dns, resolve, reject, route-options -- and before the
 // first rule that does (action "route", "bypass", or no action, which
-// the kernel reads as route). The pin therefore wins over every operator
-// route rule and route.final, which is the point of pinning, but it does
+// the kernel reads as route). The pins therefore win over every operator
+// route rule and route.final, which is the point of pinning, but they do
 // not jump the guards that stand at the head of the list: the default
 // block-private reject still refuses private destinations, DNS is still
 // hijacked and answered, and names are still resolved before the check.
 // A guard an operator placed below their own route rules is not jumped
 // either way by this: those rules already decided the traffic it would
-// have seen, and the pin only takes their place.
-func applyInboundExitRules(db *gorm.DB, config *SingBoxConfig) error {
-	// The table arrives with the schema registration; until then there
-	// are no pins and the config is what it was before this feature.
-	// Refusing to build a config over a missing optional table would
-	// keep the core from starting at all.
-	if !db.Migrator().HasTable(&model.InboundExit{}) {
-		return nil
-	}
-	var mappings []model.InboundExit
-	if err := db.Order("inbound_tag").Find(&mappings).Error; err != nil {
-		return err
-	}
-	if len(mappings) == 0 {
-		return nil
-	}
-
+// have seen, and the pins only take their place.
+func applyExitRules(db *gorm.DB, config *SingBoxConfig) error {
 	inboundTags := rawTags(config.Inbounds)
 	exitTagSet := rawTags(config.Outbounds)
 	for tag := range rawTags(config.Endpoints) {
 		exitTagSet[tag] = true
 	}
-	var generated []json.RawMessage
-	for _, mapping := range mappings {
-		if !inboundTags[mapping.InboundTag] {
-			continue
-		}
-		rule := inboundExitRule{Inbound: []string{mapping.InboundTag}, Action: "reject"}
-		if exitTagSet[mapping.ExitTag] {
-			rule.Action = "route"
-			rule.Outbound = mapping.ExitTag
-		}
-		encoded, err := json.Marshal(rule)
-		if err != nil {
+
+	// The tables arrive with the schema registration; until then there
+	// are no pins and the config is what it was before these features.
+	// Refusing to build a config over a missing optional table would
+	// keep the core from starting at all.
+	generated, err := clientExitRules(db, exitTagSet)
+	if err != nil {
+		return err
+	}
+	if db.Migrator().HasTable(&model.InboundExit{}) {
+		var mappings []model.InboundExit
+		if err := db.Order("inbound_tag").Find(&mappings).Error; err != nil {
 			return err
 		}
-		generated = append(generated, encoded)
+		for _, mapping := range mappings {
+			if !inboundTags[mapping.InboundTag] {
+				continue
+			}
+			rule := inboundExitRule{Inbound: []string{mapping.InboundTag}, Action: "reject"}
+			if exitTagSet[mapping.ExitTag] {
+				rule.Action = "route"
+				rule.Outbound = mapping.ExitTag
+			}
+			encoded, err := json.Marshal(rule)
+			if err != nil {
+				return err
+			}
+			generated = append(generated, encoded)
+		}
 	}
 	if len(generated) == 0 {
 		return nil
@@ -308,6 +310,12 @@ func applyInboundExitRules(db *gorm.DB, config *SingBoxConfig) error {
 	route["rules"] = encodedRules
 	config.Route, err = json.Marshal(route)
 	return err
+}
+
+// applyInboundExitRules is the name this injection had before per-client
+// pins joined it; it applies both, client rules first.
+func applyInboundExitRules(db *gorm.DB, config *SingBoxConfig) error {
+	return applyExitRules(db, config)
 }
 
 // exitRuleInsertAt is where the generated rules go: past the leading
