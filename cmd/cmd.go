@@ -74,13 +74,9 @@ func ParseCmd() {
 	flag.Parse()
 	if showVersion {
 		fmt.Println("S-UI Panel\t", config.GetVersion())
-		info, ok := debug.ReadBuildInfo()
-		if ok {
-			for _, dep := range info.Deps {
-				if dep.Path == "github.com/sagernet/sing-box" {
-					fmt.Println("Sing-Box\t", dep.Version)
-					break
-				}
+		if info, ok := debug.ReadBuildInfo(); ok {
+			if version := coreVersion(info); version != "" {
+				fmt.Println("Sing-Box\t", version)
 			}
 		}
 		return
@@ -142,4 +138,27 @@ func ParseCmd() {
 		fmt.Println("Invalid subcommands")
 		flag.Usage()
 	}
+}
+
+// coreVersion is the sing-box module actually linked into this binary, read
+// from the build info so it cannot drift from go.mod. go.mod replaces
+// github.com/sagernet/sing-box with the extended fork, and build info keeps
+// the replaced module's version in dep.Version (the upstream release that is
+// not in the binary), so the replacement has to come from dep.Replace; it is
+// named in the output because its version alone does not say which core it
+// is. service/server.go reads the same field for the dashboard's coreVersion.
+func coreVersion(info *debug.BuildInfo) string {
+	if info == nil {
+		return ""
+	}
+	for _, dep := range info.Deps {
+		if dep.Path != "github.com/sagernet/sing-box" {
+			continue
+		}
+		if dep.Replace != nil {
+			return fmt.Sprintf("%s (%s)", dep.Replace.Version, dep.Replace.Path)
+		}
+		return dep.Version
+	}
+	return ""
 }
