@@ -224,7 +224,7 @@ func (b *routingBuilder) build(options option.Options, remembered *ruleSetMemory
 	// The router is made while the context still leads to the DNS router proxy,
 	// and keeps that: a DNS stream it hijacks stays with it for as long as the
 	// client holds it, long after the DNS router of this generation is closed.
-	router := route.NewRouter(ctx, b.logFactory, routeOptions, dnsOptions)
+	router := route.NewRouter(ctx, b.logFactory, "router", routeOptions, dnsOptions)
 	ctx = service.ContextWith[adapter.DNSRouter](ctx, dnsRouter)
 	ctx = service.ContextWith[adapter.DNSRuleSetUpdateValidator](ctx, dnsRouter)
 	ctx = service.ContextWith[adapter.Router](ctx, router)
@@ -572,6 +572,9 @@ func (p *dnsRouterProxy) Lookup(ctx context.Context, domain string, options adap
 }
 
 func (p *dnsRouterProxy) ClearCache() { p.d().ClearCache() }
+func (p *dnsRouterProxy) LookupECHPublicName(domain string) string {
+	return p.d().LookupECHPublicName(domain)
+}
 func (p *dnsRouterProxy) LookupReverseMapping(ip netip.Addr) (string, bool) {
 	return p.d().LookupReverseMapping(ip)
 }

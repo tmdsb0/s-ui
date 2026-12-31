@@ -9,6 +9,7 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	boxCertificate "github.com/sagernet/sing-box/adapter/certificate"
+	"github.com/sagernet/sing-box/adapter/provider"
 	"github.com/sagernet/sing-box/common/certificate"
 	"github.com/sagernet/sing-box/common/dialer"
 	"github.com/sagernet/sing-box/common/httpclient"
@@ -48,6 +49,7 @@ type Box struct {
 	outbound            *manager.OutboundManager
 	service             *manager.ServiceManager
 	certificateProvider *boxCertificate.Manager
+	provider            *provider.Manager
 	connection          *route.ConnectionManager
 	// The DNS transports, the DNS router, the router and the reference
 	// manager, which a reload replaces as a set (see routing.go). The rest
@@ -138,6 +140,10 @@ func NewBox(options Options) (*Box, error) {
 	dnsTransportRegistry := service.FromContext[adapter.DNSTransportRegistry](ctx)
 	serviceRegistry := service.FromContext[adapter.ServiceRegistry](ctx)
 	certificateProviderRegistry := service.FromContext[adapter.CertificateProviderRegistry](ctx)
+	providerRegistry := service.FromContext[adapter.ProviderRegistry](ctx)
+	if providerRegistry == nil {
+		providerRegistry = ProviderRegistry()
+	}
 
 	if endpointRegistry == nil {
 		return nil, E.New("missing endpoint registry in context")
@@ -243,12 +249,14 @@ func NewBox(options Options) (*Box, error) {
 	}()
 	serviceManager := manager.NewServiceManager(logFactory.NewLogger("service"), serviceRegistry)
 	certificateProviderManager := boxCertificate.NewManager(certificateProviderRegistry)
+	providerManager := provider.NewManager(providerRegistry)
 	service.MustRegister[adapter.EndpointManager](ctx, endpointManager)
 	service.MustRegister[adapter.InboundManager](ctx, inboundManager)
 	service.MustRegister[adapter.OutboundManager](ctx, outboundManager)
 	service.MustRegister[adapter.DNSTransportManager](ctx, &dnsTransportProxy{routing})
 	service.MustRegister[adapter.ServiceManager](ctx, serviceManager)
 	service.MustRegister[adapter.CertificateProviderManager](ctx, certificateProviderManager)
+	service.MustRegister[adapter.ProviderManager](ctx, providerManager)
 	service.MustRegister[adapter.DNSRouter](ctx, dnsRouter)
 	service.MustRegister[adapter.DNSRuleSetUpdateValidator](ctx, dnsRouter)
 	networkManager, err := route.NewNetworkManager(ctx, logFactory.NewLogger("network"), routeOptions, dnsOptions)
@@ -385,6 +393,25 @@ func NewBox(options Options) (*Box, error) {
 			return nil, E.Cause(err, "initialize outbound[", i, "]")
 		}
 	}
+	for i, providerOptions := range options.Providers {
+		var tag string
+		if providerOptions.Tag != "" {
+			tag = providerOptions.Tag
+		} else {
+			tag = F.ToString(i)
+		}
+		err = providerManager.Create(
+			ctx,
+			router,
+			logFactory,
+			tag,
+			providerOptions.Type,
+			providerOptions.Options,
+		)
+		if err != nil {
+			return nil, E.Cause(err, "initialize provider[", i, "]")
+		}
+	}
 	for i, certificateProviderOptions := range options.CertificateProviders {
 		var tag string
 		if certificateProviderOptions.Tag != "" {
@@ -488,6 +515,7 @@ func NewBox(options Options) (*Box, error) {
 		outbound:            outboundManager,
 		service:             serviceManager,
 		certificateProvider: certificateProviderManager,
+		provider:            providerManager,
 		connection:          connectionManager,
 		routing:             routing,
 		parts:               routing.parts(),
@@ -583,6 +611,7 @@ func (s *Box) preStart() error {
 		boxComponent{"outbound", s.outbound},
 		boxComponent{"endpoint", s.endpoint},
 		boxComponent{"certificate-provider", s.certificateProvider},
+		boxComponent{"provider", s.provider},
 		boxComponent{"inbound", s.inbound},
 		boxComponent{"service", s.service},
 	)
@@ -626,6 +655,7 @@ func (s *Box) start() error {
 	err = s.startComponents(adapter.StartStateStart,
 		boxComponent{"endpoint", s.endpoint},
 		boxComponent{"certificate-provider", s.certificateProvider},
+		boxComponent{"provider", s.provider},
 		boxComponent{"inbound", s.inbound},
 		boxComponent{"service", s.service},
 	)
@@ -641,6 +671,7 @@ func (s *Box) start() error {
 		boxComponent{partRouter, s.parts[partRouter]},
 		boxComponent{"endpoint", s.endpoint},
 		boxComponent{"certificate-provider", s.certificateProvider},
+		boxComponent{"provider", s.provider},
 		boxComponent{"inbound", s.inbound},
 		boxComponent{"service", s.service},
 	)
@@ -660,6 +691,7 @@ func (s *Box) start() error {
 		boxComponent{"outbound", s.outbound},
 		boxComponent{"endpoint", s.endpoint},
 		boxComponent{"certificate-provider", s.certificateProvider},
+		boxComponent{"provider", s.provider},
 		boxComponent{"inbound", s.inbound},
 		boxComponent{"service", s.service},
 	)

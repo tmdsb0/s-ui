@@ -42,7 +42,7 @@ type Core struct {
 
 func NewCore() *Core {
 	ctx := sb.Context(context.Background(), InboundRegistry(), OutboundRegistry(),
-		EndpointRegistry(), DNSTransportRegistry(), ServiceRegistry(), CertificateProviderRegistry())
+		EndpointRegistry(), ProviderRegistry(), DNSTransportRegistry(), ServiceRegistry(), CertificateProviderRegistry())
 	return &Core{ctx: ctx}
 }
 

@@ -154,3 +154,19 @@ func (m *ruleSetMemory) LoadSelected(string) string          { return "" }
 func (m *ruleSetMemory) StoreSelected(string, string) error  { return nil }
 func (m *ruleSetMemory) LoadGroupExpand(string) (bool, bool) { return false, false }
 func (m *ruleSetMemory) StoreGroupExpand(string, bool) error { return nil }
+
+// Extended-core CacheFile additions. Spike stubs: WARP/MASQUE profiles and
+// subscriptions are not persisted through the cache file yet, so the core
+// re-registers (or uses the profile embedded in the panel config) on start.
+// Real persistence is required before shipping the free-node features.
+func (m *ruleSetMemory) StoreWARPConfig() bool                             { return false }
+func (m *ruleSetMemory) LoadWARPConfig(string) *adapter.SavedBinary        { return nil }
+func (m *ruleSetMemory) SaveWARPConfig(string, *adapter.SavedBinary) error { return nil }
+func (m *ruleSetMemory) StoreMASQUEConfig() bool                           { return false }
+func (m *ruleSetMemory) LoadMASQUEConfig(string) *adapter.SavedBinary      { return nil }
+func (m *ruleSetMemory) SaveMASQUEConfig(string, *adapter.SavedBinary) error {
+	return nil
+}
+func (m *ruleSetMemory) StoreSubscriptions() bool                            { return false }
+func (m *ruleSetMemory) LoadSubscription(string) *adapter.SavedBinary        { return nil }
+func (m *ruleSetMemory) SaveSubscription(string, *adapter.SavedBinary) error { return nil }
