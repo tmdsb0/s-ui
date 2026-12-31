@@ -36,6 +36,12 @@ type ExitIPResult struct {
 // itself, then an HTTP client whose transport hands back that one
 // connection, with the box's root pool and NTP time for TLS.
 func (c *Core) CheckExitIP(tag string) (result ExitIPResult) {
+	return c.CheckExitIPTimeout(tag, checkTimeout)
+}
+
+// CheckExitIPTimeout is CheckExitIP with a caller-chosen bound, for the
+// WARP endpoint scan probing many temporary tunnels.
+func (c *Core) CheckExitIPTimeout(tag string, timeout time.Duration) (result ExitIPResult) {
 	box, err := c.running()
 	if err != nil {
 		result.Error = "core not running"
@@ -47,7 +53,7 @@ func (c *Core) CheckExitIP(tag string) (result ExitIPResult) {
 		return result
 	}
 
-	ctx, cancel := context.WithTimeout(box.scope.Context(), checkTimeout)
+	ctx, cancel := context.WithTimeout(box.scope.Context(), timeout)
 	defer cancel()
 
 	start := time.Now()
@@ -74,7 +80,7 @@ func (c *Core) CheckExitIP(tag string) (result ExitIPResult) {
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
-		Timeout: checkTimeout,
+		Timeout: timeout,
 	}
 	defer client.CloseIdleConnections()
 

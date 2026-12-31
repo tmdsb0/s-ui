@@ -117,7 +117,10 @@ type FreeNodeStatus struct {
 	WarpRegistered   bool             `json:"warp_registered"`
 	MasqueRegistered bool             `json:"masque_registered"`
 	Profile          *FreeNodeProfile `json:"profile,omitempty"`
-	LastTest         *FreeNodeTest    `json:"last_test,omitempty"`
+	// Endpoint is the manual endpoint pin state (warp_endpoint.go):
+	// auto for the profile default, manual for a pinned ip:port.
+	Endpoint *FreeNodeEndpoint `json:"endpoint"`
+	LastTest *FreeNodeTest     `json:"last_test,omitempty"`
 }
 
 type FreeNodeService struct {
@@ -259,6 +262,29 @@ func validateAmneziaJunk(params map[string]interface{}) error {
 // in the extended core): an empty profile object means "register or reuse
 // the saved profile", which is the whole point of the profile store.
 func freeNodeObject(mode FreeNodeMode) (endpoint *model.Endpoint, outbound *model.Outbound, err error) {
+	return freeNodeObjectWithEndpoint(mode, "")
+}
+
+// freeNodeObjectWithEndpoint is freeNodeObject with the pinned endpoint
+// address ("" for auto) written into the options, so a mode switch does
+// not silently drop the pin.
+func freeNodeObjectWithEndpoint(mode FreeNodeMode, address string) (endpoint *model.Endpoint, outbound *model.Outbound, err error) {
+	endpoint, outbound, err = freeNodeObjectBare(mode)
+	if err != nil || address == "" {
+		return endpoint, outbound, err
+	}
+	if endpoint != nil {
+		endpoint.Options, err = applyWarpEndpointToOptions(endpoint.Options, address)
+	} else {
+		outbound.Options, err = applyWarpEndpointToOptions(outbound.Options, address)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	return endpoint, outbound, nil
+}
+
+func freeNodeObjectBare(mode FreeNodeMode) (endpoint *model.Endpoint, outbound *model.Outbound, err error) {
 	switch mode {
 	case FreeNodeWG:
 		options, err := json.Marshal(map[string]interface{}{})
@@ -297,11 +323,15 @@ func freeNodeObject(mode FreeNodeMode) (endpoint *model.Endpoint, outbound *mode
 // core still has the old object, which is the same save-then-restart order
 // ConfigService.Save uses.
 func storeFreeNodeMode(mode FreeNodeMode) error {
-	endpoint, outbound, err := freeNodeObject(mode)
+	db := database.GetDB()
+	address, err := warpEndpointSetting(db)
 	if err != nil {
 		return err
 	}
-	db := database.GetDB()
+	endpoint, outbound, err := freeNodeObjectWithEndpoint(mode, address)
+	if err != nil {
+		return err
+	}
 	return db.Transaction(func(tx *gorm.DB) error {
 		oldEndpoint, oldOutbound, err := freeNodeObjects(tx)
 		if err != nil {
@@ -405,6 +435,11 @@ func (s *FreeNodeService) GetFreeNodeStatus() (*FreeNodeStatus, error) {
 		status.Profile = profileSummary(mode.profileKind())
 		status.Registered = status.Profile != nil
 	}
+	endpointStatus, err := freeNodeEndpointStatus(database.GetDB(), mode)
+	if err != nil {
+		return nil, err
+	}
+	status.Endpoint = endpointStatus
 	freeNodeTestMu.Lock()
 	if freeNodeLastTest != nil {
 		last := *freeNodeLastTest

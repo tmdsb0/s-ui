@@ -96,6 +96,13 @@ func (a *APIHandler) postHandler(c *gin.Context) {
 		a.testVpnGate(c)
 	case "testVpnGateNodes":
 		a.testVpnGateNodes(c)
+	case "setVpnGateSelection":
+		a.setVpnGateSelection(c)
+	case "scanWarpEndpoints":
+		// POST: it dials out through temporary tunnels, like testFreeNode.
+		a.scanWarpEndpoints(c)
+	case "setWarpEndpoint":
+		a.setWarpEndpoint(c)
 	case "testFreeNode":
 		// POST, not GET like checkOutbound: it makes the server dial out
 		// through the free node, so it gets the same SameOrigin treatment
@@ -280,6 +287,28 @@ func (a *APIHandler) testVpnGate(c *gin.Context) {
 func (a *APIHandler) testVpnGateNodes(c *gin.Context) {
 	results, err := (&service.VpnGateService{}).TestVpnGateNodes()
 	jsonObj(c, results, err)
+}
+
+// setVpnGateSelection pins the VPN Gate exit to one pool node
+// (mode=manual, node_id from getVpnGatePool's nodes) or returns it to
+// the ranked auto group (mode=auto).
+func (a *APIHandler) setVpnGateSelection(c *gin.Context) {
+	status, err := (&service.VpnGateService{}).SetVpnGateSelection(c.PostForm("mode"), c.PostForm("node_id"))
+	jsonObj(c, status, err)
+}
+
+// scanWarpEndpoints probes candidate WARP endpoints for the current free
+// node mode; it changes no configuration.
+func (a *APIHandler) scanWarpEndpoints(c *gin.Context) {
+	scan, err := (&service.FreeNodeService{}).ScanWarpEndpoints()
+	jsonObj(c, scan, err)
+}
+
+// setWarpEndpoint pins warp-free to address=ip:port, or restores the
+// profile default for address=auto or empty.
+func (a *APIHandler) setWarpEndpoint(c *gin.Context) {
+	status, err := (&service.FreeNodeService{}).SetWarpEndpoint(c.PostForm("address"))
+	jsonObj(c, status, err)
 }
 
 func (a *APIHandler) testFreeNode(c *gin.Context) {

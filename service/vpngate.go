@@ -70,6 +70,13 @@ const (
 	settingVpnGateRefreshHours = "vpngate_refresh_hours"
 	settingVpnGateLastRefresh  = "vpngate_last_refresh"
 	settingVpnGateLastError    = "vpngate_last_error"
+	// Manual exit selection (setVpnGateSelection): mode auto|manual plus,
+	// for manual, the stable node id and the ip/country it had when picked,
+	// so the status can still name the pick after it leaves the pool.
+	settingVpnGateSelectionMode    = "vpngate_selection_mode"
+	settingVpnGateSelectionNodeID  = "vpngate_selection_node_id"
+	settingVpnGateSelectionIP      = "vpngate_selection_ip"
+	settingVpnGateSelectionCountry = "vpngate_selection_country"
 )
 
 const (
@@ -99,9 +106,35 @@ type VpnGateConfig struct {
 	RefreshHours int      `json:"refresh_hours"`
 }
 
-// VpnGateSelectedNode is one selected pool row as the status reports it.
-// It never carries the OpenVPN configuration text.
+// VpnGateSelection is the operator's exit selection as the status reports
+// it: auto (the urltest group over the ranked pool) or manual (one pinned
+// pool node). Online is false only for a manual pick that is no longer in
+// the pool; the pick is kept and the exit fails closed until the operator
+// picks another node or returns to auto.
+type VpnGateSelection struct {
+	Mode    string `json:"mode"` // "auto" or "manual"
+	NodeID  string `json:"node_id"`
+	IP      string `json:"ip"`
+	Country string `json:"country"`
+	Online  bool   `json:"online"`
+}
+
+// vpnGateNodeID is a pool row's stable identity across refreshes: the
+// hostname and IP the list publishes for it (the same pair parseVpnGateList
+// de-duplicates on). The row's database id is not stable -- a refresh
+// replaces every row -- so manual selection names nodes by this instead.
+func vpnGateNodeID(node model.VpnGateNode) string {
+	return strings.ToLower(node.Hostname) + "|" + node.IP
+}
+
+// VpnGateSelectedNode is one pool row as the status reports it, in both
+// the selected list and the full nodes list. It never carries the OpenVPN
+// configuration text. Selected is true only for the manually pinned node
+// (selection.mode == "manual"); in auto mode no row is marked, the group
+// membership is the selected list itself.
 type VpnGateSelectedNode struct {
+	ID           string `json:"id"`
+	Selected     bool   `json:"selected"`
 	Hostname     string `json:"hostname"`
 	IP           string `json:"ip"`
 	CountryLong  string `json:"country_long"`
@@ -129,10 +162,15 @@ type VpnGateTest struct {
 
 // VpnGatePoolStatus is what GetVpnGatePool returns.
 type VpnGatePoolStatus struct {
-	Config    VpnGateConfig         `json:"config"`
-	Total     int                   `json:"total"`
-	Countries map[string]int        `json:"countries"` // pool rows per CountryShort
-	Selected  []VpnGateSelectedNode `json:"selected"`
+	Config    VpnGateConfig    `json:"config"`
+	Selection VpnGateSelection `json:"selection"`
+	Total     int              `json:"total"`
+	Countries map[string]int   `json:"countries"` // pool rows per CountryShort
+	// Nodes is every pool row, best first, so a manual pick can be made
+	// from the whole pool; Selected is the rows materialised behind
+	// exit-vpngate (the ranked few in auto, the pinned node in manual).
+	Nodes    []VpnGateSelectedNode `json:"nodes"`
+	Selected []VpnGateSelectedNode `json:"selected"`
 	// LastRefresh is the unix time of the last successful refresh, 0 when
 	// the pool has never been refreshed. LastError is the most recent
 	// refresh failure; a success clears it.
@@ -310,6 +348,85 @@ func (s *VpnGateService) SetVpnGateConfig(cfg VpnGateConfig) (*VpnGateConfig, er
 	}
 	MarkUpdated()
 	return &cfg, nil
+}
+
+// vpnGateSelection is the stored manual-selection record. Mode is "auto"
+// unless the setting says "manual" with a node id: a half-written or
+// hand-edited record must not pin the exit to nothing.
+type vpnGateSelection struct {
+	Manual  bool
+	NodeID  string
+	IP      string
+	Country string
+}
+
+func getVpnGateSelection(db *gorm.DB) (*vpnGateSelection, error) {
+	sel := &vpnGateSelection{}
+	for _, item := range []struct {
+		key string
+		dst *string
+	}{
+		{settingVpnGateSelectionNodeID, &sel.NodeID},
+		{settingVpnGateSelectionIP, &sel.IP},
+		{settingVpnGateSelectionCountry, &sel.Country},
+	} {
+		value, ok, err := vpnGateSetting(db, item.key)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			*item.dst = value
+		}
+	}
+	mode, _, err := vpnGateSetting(db, settingVpnGateSelectionMode)
+	if err != nil {
+		return nil, err
+	}
+	sel.Manual = mode == "manual" && sel.NodeID != ""
+	if !sel.Manual {
+		sel.NodeID, sel.IP, sel.Country = "", "", ""
+	}
+	return sel, nil
+}
+
+func storeVpnGateSelection(tx *gorm.DB, sel *vpnGateSelection) error {
+	mode := "auto"
+	if sel.Manual {
+		mode = "manual"
+	}
+	for key, value := range map[string]string{
+		settingVpnGateSelectionMode:    mode,
+		settingVpnGateSelectionNodeID:  sel.NodeID,
+		settingVpnGateSelectionIP:      sel.IP,
+		settingVpnGateSelectionCountry: sel.Country,
+	} {
+		if err := setVpnGateSetting(tx, key, value); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// status renders the selection for the API against the current pool: a
+// manual pick still in the pool reports that row's ip/country and
+// online=true; a pick that has left the pool keeps its recorded ip/country
+// with online=false. Auto has no pinned node and is always online.
+func (sel *vpnGateSelection) status(nodes []model.VpnGateNode) VpnGateSelection {
+	if !sel.Manual {
+		return VpnGateSelection{Mode: "auto", Online: true}
+	}
+	status := VpnGateSelection{
+		Mode: "manual", NodeID: sel.NodeID, IP: sel.IP, Country: sel.Country,
+	}
+	for _, node := range nodes {
+		if vpnGateNodeID(node) == sel.NodeID {
+			status.IP = node.IP
+			status.Country = node.CountryShort
+			status.Online = true
+			break
+		}
+	}
+	return status
 }
 
 // VpnGateRefreshDue reports whether the scheduled refresh should run now:
@@ -653,6 +770,31 @@ func applyVpnGateSelection(nodes []model.VpnGateNode, cfg *VpnGateConfig) {
 		perCountry[country]++
 		nodes[i].Selected = true
 		nodes[i].Tag = fmt.Sprintf("%s%s-%d", vpnGateTagPrefix, country, perCountry[country])
+	}
+}
+
+// applyVpnGateSelectionMode marks the rows behind exit-vpngate for the
+// stored selection. Auto is the ranked selection above. Manual pins the
+// one picked node -- overriding the country filter and limit, which are
+// auto-mode ranking inputs -- and marks nothing when the pick is no
+// longer in the pool, so the group materialises as block (fail-closed)
+// rather than silently switching to another volunteer server.
+func applyVpnGateSelectionMode(nodes []model.VpnGateNode, cfg *VpnGateConfig, sel *vpnGateSelection) {
+	if sel == nil || !sel.Manual {
+		applyVpnGateSelection(nodes, cfg)
+		return
+	}
+	for i := range nodes {
+		nodes[i].Selected = false
+		nodes[i].Tag = ""
+		if vpnGateNodeID(nodes[i]) == sel.NodeID {
+			country := strings.ToLower(nodes[i].CountryShort)
+			if len(country) != 2 {
+				country = "xx"
+			}
+			nodes[i].Selected = true
+			nodes[i].Tag = fmt.Sprintf("%s%s-1", vpnGateTagPrefix, country)
+		}
 	}
 }
 
@@ -1054,11 +1196,34 @@ func vpnGateEndpoint(node model.VpnGateNode) (*model.Endpoint, error) {
 // selected endpoint tags, or block when there are none -- fail-closed,
 // never a direct fallback.
 func vpnGateExitOutbound(tags []string) (*model.Outbound, error) {
+	return vpnGateExitOutboundMode(tags, false)
+}
+
+// vpnGateExitOutboundMode is vpnGateExitOutbound with the manual form: a
+// selector whose only member (and default) is the pinned node's endpoint,
+// so the exit cannot drift to another node the way a urltest group would.
+// No tags is block in both modes -- in manual that is the pinned node
+// having left the pool, and it stays block until the operator acts.
+func vpnGateExitOutboundMode(tags []string, manual bool) (*model.Outbound, error) {
 	if len(tags) == 0 {
 		return &model.Outbound{
 			Type:    "block",
 			Tag:     VpnGateExitTag,
 			Options: json.RawMessage(`{}`),
+		}, nil
+	}
+	if manual {
+		options, err := json.Marshal(map[string]interface{}{
+			"outbounds": tags,
+			"default":   tags[0],
+		})
+		if err != nil {
+			return nil, err
+		}
+		return &model.Outbound{
+			Type:    "selector",
+			Tag:     VpnGateExitTag,
+			Options: options,
 		}, nil
 	}
 	options, err := json.Marshal(map[string]interface{}{
@@ -1169,14 +1334,18 @@ func (s *VpnGateService) RefreshVpnGate(ctx context.Context) (*VpnGatePoolStatus
 	if err != nil {
 		return nil, err
 	}
+	sel, err := getVpnGateSelection(database.GetDB())
+	if err != nil {
+		return nil, err
+	}
 	body, err := vpnGateFetch(ctx)
 	if err == nil {
 		var nodes []model.VpnGateNode
 		nodes, err = parseVpnGateList(body, time.Now().Unix())
 		if err == nil {
-			applyVpnGateSelection(nodes, cfg)
+			applyVpnGateSelectionMode(nodes, cfg, sel)
 			var changed bool
-			changed, err = s.storeVpnGatePool(nodes, cfg)
+			changed, err = s.storeVpnGatePool(nodes, cfg, sel, true)
 			if err == nil {
 				MarkUpdated()
 				if changed {
@@ -1203,6 +1372,68 @@ func (s *VpnGateService) RefreshVpnGate(ctx context.Context) (*VpnGatePoolStatus
 		return nil, err
 	}
 	return status, err
+}
+
+// SetVpnGateSelection stores the exit selection and re-materialises the
+// group from the pool already stored, without fetching the list: auto
+// restores the ranked urltest group, manual pins the one node named by
+// nodeID (a pool row's stable id, as getVpnGatePool reports it). A manual
+// pick must be in the current pool -- pinning a node that is not there
+// would only ever fail closed -- but a pick that later leaves the pool on
+// refresh is kept, with the group block, until the operator acts here.
+func (s *VpnGateService) SetVpnGateSelection(mode, nodeID string) (*VpnGatePoolStatus, error) {
+	if mode != "auto" && mode != "manual" {
+		return nil, common.NewErrorf("unknown selection mode %q: want auto or manual", mode)
+	}
+	if mode == "manual" && strings.TrimSpace(nodeID) == "" {
+		return nil, common.NewError("manual selection requires node_id")
+	}
+	if !vpnGateRefreshMu.TryLock() {
+		return nil, common.NewError("a VPN Gate refresh is already in progress")
+	}
+	defer vpnGateRefreshMu.Unlock()
+
+	cfg, err := s.GetVpnGateConfig()
+	if err != nil {
+		return nil, err
+	}
+	var nodes []model.VpnGateNode
+	if err := database.GetDB().Find(&nodes).Error; err != nil {
+		return nil, err
+	}
+	sel := &vpnGateSelection{}
+	if mode == "manual" {
+		sel.Manual = true
+		sel.NodeID = strings.TrimSpace(nodeID)
+		found := false
+		for _, node := range nodes {
+			if vpnGateNodeID(node) == sel.NodeID {
+				sel.IP = node.IP
+				sel.Country = node.CountryShort
+				found = true
+				break
+			}
+		}
+		if !found {
+			return nil, common.NewErrorf("node %q is not in the current pool; refresh the pool and pick from it", sel.NodeID)
+		}
+	}
+	applyVpnGateSelectionMode(nodes, cfg, sel)
+	changed, err := s.storeVpnGatePool(nodes, cfg, sel, false)
+	if err != nil {
+		return nil, err
+	}
+	MarkUpdated()
+	if changed {
+		if restartErr := s.restartAfterVpnGate(); restartErr != nil {
+			status, statusErr := s.GetVpnGatePool()
+			if statusErr != nil {
+				return nil, statusErr
+			}
+			return status, common.NewErrorf("selection stored but core restart failed: %v", restartErr)
+		}
+	}
+	return s.GetVpnGatePool()
 }
 
 // restartAfterVpnGate restarts the core with the objects a refresh just
@@ -1237,8 +1468,12 @@ func (s *VpnGateService) recordVpnGateError(refreshErr error) {
 // storeVpnGatePool replaces the pool rows and the managed objects in one
 // transaction and reports whether the core-facing objects changed (and so
 // need a restart). It refuses -- rolling everything back, pool included --
-// when a tag it needs is held by a foreign object.
-func (s *VpnGateService) storeVpnGatePool(nodes []model.VpnGateNode, cfg *VpnGateConfig) (bool, error) {
+// when a tag it needs is held by a foreign object. The selection record
+// is written in the same transaction, so a refused store cannot leave a
+// pick persisted that the group does not reflect. isRefresh separates a
+// list refresh (updates last_refresh, clears last_error) from a selection
+// change re-materialising the pool already stored.
+func (s *VpnGateService) storeVpnGatePool(nodes []model.VpnGateNode, cfg *VpnGateConfig, sel *vpnGateSelection, isRefresh bool) (bool, error) {
 	selected := selectedVpnGateNodes(nodes)
 	newTags := map[string]bool{}
 	for _, node := range selected {
@@ -1271,7 +1506,7 @@ func (s *VpnGateService) storeVpnGatePool(nodes []model.VpnGateNode, cfg *VpnGat
 				return common.NewErrorf("tag %s is held by a %s outbound, not a managed VPN Gate node; refusing to overwrite it", outbound.Tag, outbound.Type)
 			}
 			if outbound.Tag == VpnGateExitTag {
-				if outbound.Type != "urltest" && outbound.Type != "block" {
+				if outbound.Type != "urltest" && outbound.Type != "selector" && outbound.Type != "block" {
 					return common.NewErrorf("tag %s is held by a %s outbound, not the VPN Gate exit group; refusing to overwrite it", VpnGateExitTag, outbound.Type)
 				}
 				exitOutbound = &outbounds[i]
@@ -1312,7 +1547,7 @@ func (s *VpnGateService) storeVpnGatePool(nodes []model.VpnGateNode, cfg *VpnGat
 				desired = append(desired, endpoint)
 				tags = append(tags, node.Tag)
 			}
-			group, err := vpnGateExitOutbound(tags)
+			group, err := vpnGateExitOutboundMode(tags, sel != nil && sel.Manual)
 			if err != nil {
 				return err
 			}
@@ -1360,6 +1595,14 @@ func (s *VpnGateService) storeVpnGatePool(nodes []model.VpnGateNode, cfg *VpnGat
 			changed = true
 		}
 
+		if sel != nil {
+			if err := storeVpnGateSelection(tx, sel); err != nil {
+				return err
+			}
+		}
+		if !isRefresh {
+			return nil
+		}
 		if err := setVpnGateSetting(tx, settingVpnGateLastRefresh, strconv.FormatInt(time.Now().Unix(), 10)); err != nil {
 			return err
 		}
@@ -1402,10 +1645,16 @@ func (s *VpnGateService) GetVpnGatePool() (*VpnGatePoolStatus, error) {
 	if err != nil {
 		return nil, err
 	}
+	sel, err := getVpnGateSelection(db)
+	if err != nil {
+		return nil, err
+	}
 	status := &VpnGatePoolStatus{
 		Config:    *cfg,
+		Selection: sel.status(nodes),
 		Total:     len(nodes),
 		Countries: map[string]int{},
+		Nodes:     []VpnGateSelectedNode{},
 		Selected:  []VpnGateSelectedNode{},
 		ExitTag:   VpnGateExitTag,
 		ClassNote: vpnGateClassNote,
@@ -1413,9 +1662,11 @@ func (s *VpnGateService) GetVpnGatePool() (*VpnGatePoolStatus, error) {
 	for _, node := range nodes {
 		status.Countries[node.CountryShort]++
 	}
-	selected := selectedVpnGateNodes(nodes)
-	for _, node := range selected {
-		status.Selected = append(status.Selected, VpnGateSelectedNode{
+	row := func(node model.VpnGateNode) VpnGateSelectedNode {
+		id := vpnGateNodeID(node)
+		return VpnGateSelectedNode{
+			ID:           id,
+			Selected:     sel.Manual && id == sel.NodeID,
 			Hostname:     node.Hostname,
 			IP:           node.IP,
 			CountryLong:  node.CountryLong,
@@ -1428,7 +1679,16 @@ func (s *VpnGateService) GetVpnGatePool() (*VpnGatePoolStatus, error) {
 			Class:        node.Class,
 			ClassReason:  node.ClassReason,
 			Tag:          node.Tag,
-		})
+		}
+	}
+	ranked := append([]model.VpnGateNode{}, nodes...)
+	sort.Slice(ranked, func(i, j int) bool { return vpnGateLess(ranked[i], ranked[j]) })
+	for _, node := range ranked {
+		status.Nodes = append(status.Nodes, row(node))
+	}
+	selected := selectedVpnGateNodes(nodes)
+	for _, node := range selected {
+		status.Selected = append(status.Selected, row(node))
 	}
 	if value, ok, err := vpnGateSetting(db, settingVpnGateLastRefresh); err != nil {
 		return nil, err
@@ -1459,20 +1719,31 @@ func (s *VpnGateService) GetVpnGatePool() (*VpnGatePoolStatus, error) {
 			managed++
 		}
 	}
+	groupType := "urltest"
+	if sel.Manual {
+		groupType = "selector"
+	}
 	status.Materialized = cfg.Enabled && status.WarpFreePresent && exitExists &&
 		((len(selected) == 0 && exitOutbound.Type == "block") ||
-			(len(selected) > 0 && exitOutbound.Type == "urltest" && managed == len(selected)))
+			(len(selected) > 0 && exitOutbound.Type == groupType && managed == len(selected)))
 
-	switch {
-	case !cfg.Enabled:
-		status.Note = "VPN Gate pool is disabled; the pool is stored but the exit is not materialised"
-	case !status.WarpFreePresent:
-		status.Note = "waiting for warp-free: configure the free node first; the pool is stored but no endpoints are materialised"
-	case len(selected) == 0:
-		status.Note = "no nodes selected; exit-vpngate is block (fail-closed)"
-	case s.inMaintenance():
-		status.Note = "core is stopped for maintenance; the exit applies when it starts"
+	var notes []string
+	if !cfg.Enabled {
+		notes = append(notes, "VPN Gate pool is disabled; the pool is stored but the exit is not materialised")
+	} else if !status.WarpFreePresent {
+		notes = append(notes, "waiting for warp-free: configure the free node first; the pool is stored but no endpoints are materialised")
 	}
+	if sel.Manual && !status.Selection.Online {
+		notes = append(notes, "manual selection "+sel.NodeID+" is no longer in the pool; exit-vpngate is block (fail-closed) and no other node is substituted -- pick another node or return to auto")
+	} else if sel.Manual {
+		notes = append(notes, "manual selection: exit-vpngate is pinned to "+sel.NodeID)
+	} else if cfg.Enabled && status.WarpFreePresent && len(selected) == 0 {
+		notes = append(notes, "no nodes selected; exit-vpngate is block (fail-closed)")
+	}
+	if s.inMaintenance() && cfg.Enabled && status.WarpFreePresent && len(selected) > 0 {
+		notes = append(notes, "core is stopped for maintenance; the exit applies when it starts")
+	}
+	status.Note = strings.Join(notes, "; ")
 
 	vpnGateTestMu.Lock()
 	if vpnGateLastTest != nil {
