@@ -66,6 +66,17 @@ type VpnGateHealth struct {
 	// failed probes recorded against it that have not (yet) degraded
 	// it to failed. Zero for live health and clean rows.
 	PendingFailures int `json:"pending_failures,omitempty"`
+	// ConnectingSince is the unix second the current connecting
+	// episode began, 0 when the tunnel is not connecting. It stays
+	// set after the connecting timeout judges the node dead (the
+	// kernel is still retrying) until the tunnel comes up, fails
+	// terminally, is rebuilt, or the pin switches away.
+	ConnectingSince int64 `json:"connecting_since"`
+	// FailoverDeadline is the unix second a still-connecting pinned
+	// node is judged dead and same-country failover is attempted
+	// (ConnectingSince + vpnGateConnectingTimeout), 0 when not
+	// connecting. The UI shows the wait from these two fields.
+	FailoverDeadline int64 `json:"failover_deadline"`
 }
 
 const (
@@ -99,9 +110,20 @@ const (
 	// The monitor re-reads endpoint state on this cadence; a ready node
 	// is re-probed at most every vpnGateReprobeInterval so the echo
 	// service is not hammered through every tunnel.
-	vpnGateMonitorInterval   = 10 * time.Second
-	vpnGateReprobeInterval   = 90 * time.Second
-	vpnGateConnectingStuck   = 3 * time.Minute
+	vpnGateMonitorInterval = 10 * time.Second
+	vpnGateReprobeInterval = 90 * time.Second
+	// vpnGateConnectingTimeout judges a pinned (per-client or manual)
+	// node dead when it has been connecting this long without the
+	// tunnel coming up. auth_retry nointeract backs off up to 60s
+	// between attempts and never reports a terminal error, so a
+	// dead volunteer server sits in "connecting" forever: 120s
+	// gives one full backoff plus a handshake, then the pin fails
+	// over to a usable same-country node instead of waiting for
+	// three stuck episodes across rebuilds (~13 minutes, and a
+	// restart resetting the timer could postpone it indefinitely).
+	// A freshly bound/restarted/switched-to node gets the same
+	// 120s as its grace period before it can be judged dead.
+	vpnGateConnectingTimeout = 120 * time.Second
 	vpnGateConnectingRebuild = 5 * time.Minute
 	vpnGateProbeFailRebuild  = 3
 )
@@ -150,6 +172,7 @@ type vpnGateHealthEntry struct {
 	consecFailures       int
 	terminalCounted      bool // this terminal episode already counted
 	connectingCounted    bool // this stuck-connecting episode counted
+	connectingDead       bool // connecting past the timeout: judged dead at once
 	rebuiltSinceReady    bool
 	terminalAfterRebuild bool
 	nextFailoverAttempt  time.Time
@@ -196,7 +219,39 @@ func vpnGateHealthSnapshot(tag string) VpnGateHealth {
 	if entry == nil {
 		return unknown
 	}
-	return entry.health
+	health := entry.health
+	if !entry.connectingSince.IsZero() {
+		health.ConnectingSince = entry.connectingSince.Unix()
+		health.FailoverDeadline = entry.connectingSince.Add(vpnGateConnectingTimeout).Unix()
+	}
+	return health
+}
+
+// resetVpnGateHealthForSwitch arms a fresh connecting episode for a
+// tag a pin just switched to: the new node gets the full connecting
+// timeout as grace, and no death state from the previous node behind
+// the same tag (the manual pick reuses vpngate-<cc>-1) can judge it
+// dead or chain another switch.
+func resetVpnGateHealthForSwitch(tag string) {
+	if tag == "" {
+		return
+	}
+	entry := vpnGateHealthEntryFor(tag)
+	vpnGateHealthMu.Lock()
+	defer vpnGateHealthMu.Unlock()
+	now := time.Now()
+	entry.health = VpnGateHealth{State: VpnGateHealthConnecting,
+		LastCheck: now.UTC().Format(time.RFC3339)}
+	entry.connectingSince = now
+	entry.failures = 0
+	entry.nextRebuild = time.Time{}
+	entry.consecFailures = 0
+	entry.terminalCounted = false
+	entry.connectingCounted = false
+	entry.connectingDead = false
+	entry.rebuiltSinceReady = false
+	entry.terminalAfterRebuild = false
+	entry.nextFailoverAttempt = time.Time{}
 }
 
 func vpnGateHealthEntryFor(tag string) *vpnGateHealthEntry {
@@ -250,6 +305,7 @@ func recordVpnGateProbeOpts(tag string, exit core.ExitIPResult, opts vpnGateReco
 		entry.consecFailures = 0
 		entry.terminalCounted = false
 		entry.connectingCounted = false
+		entry.connectingDead = false
 		entry.rebuiltSinceReady = false
 		entry.terminalAfterRebuild = false
 		entry.nextFailoverAttempt = time.Time{}
@@ -453,6 +509,9 @@ func recordVpnGateConnecting(tag string) {
 	if entry.health.State != VpnGateHealthReady {
 		entry.health.State = VpnGateHealthConnecting
 		entry.health.Category = ""
+		if entry.connectingSince.IsZero() {
+			entry.connectingSince = time.Now()
+		}
 	}
 	entry.health.LastCheck = time.Now().UTC().Format(time.RFC3339)
 }
@@ -516,7 +575,18 @@ func prewarmVpnGateHealth() {
 		for _, tag := range tags {
 			if entry := vpnGateHealthByTag[tag]; entry != nil {
 				entry.health = VpnGateHealth{State: VpnGateHealthUnknown}
-				entry.connectingSince = time.Time{}
+				// A per-client tag names one node (hash of its id):
+				// keep its connecting timer across a restart the
+				// panel caused for another pin, or repeated restarts
+				// would reset the 120s deadline forever and a stuck
+				// exit would never be judged dead. Group/manual
+				// tags are reused for whichever node ranks first,
+				// so their timer restarts with the fresh endpoint.
+				if !strings.HasPrefix(tag, vpnGateTagPrefix+"user-") {
+					entry.connectingSince = time.Time{}
+					entry.connectingDead = false
+					entry.connectingCounted = false
+				}
 			}
 		}
 		vpnGateHealthMu.Unlock()
@@ -622,6 +692,7 @@ func vpnGateCheckTag(ctx context.Context, tag string) {
 		entry.connectingSince = time.Time{}
 		entry.terminalCounted = false
 		entry.connectingCounted = false
+		entry.connectingDead = false
 		vpnGateHealthMu.Unlock()
 		if fresh {
 			return
@@ -661,6 +732,7 @@ func vpnGateCheckTag(ctx context.Context, tag string) {
 			category = VpnGateTestAuthFailed
 		}
 		vpnGateHealthMu.Lock()
+		entry.connectingSince = time.Time{}
 		entry.health.State = VpnGateHealthFailed
 		entry.health.Category = category
 		entry.health.ExitIP = ""
@@ -695,13 +767,18 @@ func vpnGateCheckTag(ctx context.Context, tag string) {
 		}
 		entry.terminalCounted = false
 		connectingFor := now.Sub(entry.connectingSince)
-		stuck := connectingFor >= vpnGateConnectingStuck
+		stuck := connectingFor >= vpnGateConnectingTimeout
 		if stuck {
+			// auth_retry keeps retrying silently, so this state
+			// never turns terminal on its own: past the timeout
+			// the node is judged dead outright (not one of three
+			// observations) and the pin fails over below.
 			entry.health.State = VpnGateHealthFailed
 			entry.health.Category = VpnGateTestTimeout
-			entry.health.Error = vpnGateFailureText(VpnGateTestTimeout, 0)
+			entry.health.Error = "连接超时"
 			entry.health.Stale = false
 			entry.health.LastCheck = now.UTC().Format(time.RFC3339)
+			entry.connectingDead = true
 			if !entry.connectingCounted {
 				entry.consecFailures++
 				entry.connectingCounted = true
@@ -717,12 +794,19 @@ func vpnGateCheckTag(ctx context.Context, tag string) {
 		}
 		entry.health.ExitIP = ""
 		entry.health.LatencyMs = 0
-		stuckError := entry.health.Error
 		due := connectingFor >= vpnGateConnectingRebuild && !now.Before(entry.nextRebuild)
 		vpnGateHealthMu.Unlock()
 		if stuck {
-			recordVpnGateProbeCacheForTag(tag, VpnGateTestTimeout, "", 0, stuckError)
-			if vpnGateAttemptFailover(tag, stuckError) {
+			recordVpnGateProbeCacheForTag(tag, VpnGateTestTimeout, "", 0, "连接超时")
+			// Switch first, rebuild only if the pin could not move
+			// (no usable same-country node, auto group): rebuilding
+			// the dead endpoint must never delay the failover.
+			// While no candidate exists this retries on the
+			// failover cooldown, so a candidate measured usable
+			// meanwhile is picked up without waiting for a rebuild.
+			if vpnGateAttemptFailover(tag, "connecting timeout: still connecting after "+
+				connectingFor.Round(time.Second).String()+
+				" (auth_retry backoff exhausted, tunnel never came up)") {
 				return
 			}
 		}
@@ -815,6 +899,7 @@ func vpnGateRebuildTag(tag, reason string) {
 	entry.rebuiltSinceReady = true
 	entry.terminalCounted = false
 	entry.connectingCounted = false
+	entry.connectingDead = false
 	entry.nextRebuild = time.Now().Add(vpnGateRebuildBackoff(entry.failures + 1))
 	vpnGateHealthMu.Unlock()
 }

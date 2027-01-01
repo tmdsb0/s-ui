@@ -197,14 +197,63 @@ const (
 	// dead: a candidate may appear in the cache meanwhile (the next
 	// probe run), and the alert must not be rewritten every tick.
 	vpnGateFailoverCooldown = time.Minute
+	// vpnGateFailoverMinInterval is the shortest gap between two
+	// switches of the same pin: a node switched to gets at least
+	// its connecting-timeout grace before it can be replaced, so
+	// a run of dead volunteer servers cannot chain-switch an
+	// employee through the pool every few seconds.
+	vpnGateFailoverMinInterval = vpnGateConnectingTimeout
 )
+
+// vpnGateSwitchTooSoon reports whether this pin already switched
+// inside the minimum interval (from the recorded history, so it
+// survives a panel restart).
+func vpnGateSwitchTooSoon(db *gorm.DB, scope, clientName string) bool {
+	last := lastVpnGateSwitch(db, scope, clientName)
+	if last == nil {
+		return false
+	}
+	at, err := time.Parse(time.RFC3339, last.At)
+	return err == nil && time.Since(at) < vpnGateFailoverMinInterval
+}
+
+// noCandidateAlert is the fail-closed alert when no usable
+// same-country node exists; a connecting timeout names itself so
+// the operator sees the exit timed out, not a generic failure.
+func noCandidateAlert(country, reason, exitName string) string {
+	if strings.Contains(reason, "connecting timeout") {
+		return "连接超时且无可用同国节点（" + strings.ToUpper(country) +
+			"）；" + exitName + " fails closed"
+	}
+	return "no usable same-country (" + strings.ToUpper(country) +
+		") node in the probe cache; " + reason + "; " + exitName + " fails closed"
+}
 
 func vpnGateTagDead(tag string) bool {
 	vpnGateHealthMu.Lock()
 	defer vpnGateHealthMu.Unlock()
 	entry := vpnGateHealthByTag[tag]
 	return entry != nil &&
-		(entry.consecFailures >= vpnGateDeathFailures || entry.terminalAfterRebuild)
+		(entry.consecFailures >= vpnGateDeathFailures || entry.terminalAfterRebuild ||
+			entry.connectingDead)
+}
+
+// vpnGateDeadReason names why a tag is judged dead, for the switch
+// record and alerts; a connecting timeout keeps its identity
+// through the sweep paths, not just the monitor tick.
+func vpnGateDeadReason(tag string) string {
+	vpnGateHealthMu.Lock()
+	entry := vpnGateHealthByTag[tag]
+	connectingDead := entry != nil && entry.connectingDead
+	vpnGateHealthMu.Unlock()
+	if connectingDead {
+		return "connecting timeout: tunnel never came up within " +
+			vpnGateConnectingTimeout.String()
+	}
+	if reason := vpnGateHealthSnapshot(tag).Error; reason != "" {
+		return reason
+	}
+	return "health monitor failure threshold reached"
 }
 
 // vpnGateAttemptFailover moves every pin behind a dead tag to a usable
@@ -325,10 +374,7 @@ func vpnGateAttemptFailoverLocked(tag, reason string, restart bool) bool {
 func vpnGateFailoverSweep() {
 	for _, tag := range vpnGateMaterialisedTags() {
 		if vpnGateTagDead(tag) {
-			reason := vpnGateHealthSnapshot(tag).Error
-			if reason == "" {
-				reason = "health monitor failure threshold reached"
-			}
+			reason := vpnGateDeadReason(tag)
 			vpnGateAttemptFailover(tag, reason)
 		}
 	}
@@ -341,10 +387,7 @@ func vpnGateFailoverSweepLocked() bool {
 	moved := false
 	for _, tag := range vpnGateMaterialisedTags() {
 		if vpnGateTagDead(tag) {
-			reason := vpnGateHealthSnapshot(tag).Error
-			if reason == "" {
-				reason = "health monitor failure threshold reached"
-			}
+			reason := vpnGateDeadReason(tag)
 			if vpnGateAttemptFailoverLocked(tag, reason, false) {
 				moved = true
 			}
@@ -489,12 +532,15 @@ func switchClientVpnGateNodeLocked(clientName, reason string) (bool, error) {
 			"pinned node "+fromNodeID+" is dead but its country was never recorded; exit fails closed -- re-pin the client to a node")
 		return false, nil
 	}
+	if vpnGateSwitchTooSoon(db, "client", clientName) {
+		setClientFailoverAlert(clientName,
+			"刚切换到新节点，等待其连接（防连环切换）；exit fails closed until the grace period ends")
+		return false, nil
+	}
 	candidate, ok := pickVpnGateFailoverCandidate(db, country, fromNodeID,
 		vpnGatePinnedNodeIDs(db, clientName, false), cfg, time.Now())
 	if !ok {
-		setClientFailoverAlert(clientName,
-			"no usable same-country ("+strings.ToUpper(country)+") node in the probe cache; "+
-				reason+"; exit fails closed")
+		setClientFailoverAlert(clientName, noCandidateAlert(country, reason, "exit"))
 		return false, nil
 	}
 	toNodeID := vpnGateNodeID(candidate)
@@ -520,6 +566,7 @@ func switchClientVpnGateNodeLocked(clientName, reason string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	resetVpnGateHealthForSwitch(vpnGateUserEndpointTag(toNodeID))
 	MarkUpdated()
 	logger.Info("vpngate failover: client ", clientName, " ", fromNodeID, " -> ", toNodeID,
 		" (", candidate.CountryShort, "): ", reason)
@@ -549,11 +596,15 @@ func switchManualVpnGateNodeLocked(reason string) (bool, error) {
 			" is dead but its country was never recorded; exit-vpngate fails closed -- pick another node or return to auto")
 		return false, nil
 	}
+	if vpnGateSwitchTooSoon(db, "manual", "") {
+		setVpnGateSelectionAlert(
+			"刚切换到新节点，等待其连接（防连环切换）；exit-vpngate fails closed until the grace period ends")
+		return false, nil
+	}
 	candidate, ok := pickVpnGateFailoverCandidate(db, country, sel.NodeID,
 		vpnGatePinnedNodeIDs(db, "", true), cfg, time.Now())
 	if !ok {
-		setVpnGateSelectionAlert("no usable same-country (" + strings.ToUpper(country) +
-			") node in the probe cache; " + reason + "; exit-vpngate fails closed")
+		setVpnGateSelectionAlert(noCandidateAlert(country, reason, "exit-vpngate"))
 		return false, nil
 	}
 	var nodes []model.VpnGateNode
@@ -579,6 +630,14 @@ func switchManualVpnGateNodeLocked(reason string) (bool, error) {
 		logger.Warning("vpngate failover: record manual switch: ", err)
 	}
 	setVpnGateSelectionAlert("")
+	// The manual tag (vpngate-<cc>-1) is reused for the new node:
+	// clear the dead node's health/death state behind it and arm
+	// the new node's connecting grace.
+	for _, node := range nodes {
+		if node.Selected && node.Tag != "" {
+			resetVpnGateHealthForSwitch(node.Tag)
+		}
+	}
 	MarkUpdated()
 	logger.Info("vpngate failover: manual selection ", fromNodeID, " -> ", toNodeID,
 		" (", candidate.CountryShort, "): ", reason)
