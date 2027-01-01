@@ -23,6 +23,14 @@ type VpnGateProbeState struct {
 	ExitIP       string `json:"exit_ip" form:"exit_ip"`
 	LatencyMs    int    `json:"latency_ms" form:"latency_ms"`
 	Error        string `json:"error" form:"error"`
+	// PendingFailures/PendingFailureAt/PendingCategory debounce a
+	// ready row: one failed probe against a ready cache only records
+	// a pending failure here and keeps State/Category/ExitIP ready;
+	// a second consecutive failure degrades the row to failed. An ok
+	// probe clears them. Added by AutoMigrate on existing databases.
+	PendingFailures  int    `json:"pending_failures" form:"pending_failures" gorm:"default:0;not null"`
+	PendingFailureAt int64  `json:"pending_failure_at" form:"pending_failure_at" gorm:"default:0;not null"`
+	PendingCategory  string `json:"pending_category" form:"pending_category"`
 	// LastCheck is unix seconds of the completed probe.
 	LastCheck int64 `json:"last_check" form:"last_check" gorm:"default:0;not null"`
 }

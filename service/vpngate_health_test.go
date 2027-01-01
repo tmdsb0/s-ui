@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"strings"
 	"sync"
 	"testing"
@@ -29,6 +30,8 @@ type fakeVpnGateProbe struct {
 	waitHook func(ctx context.Context, tag string) (core.EndpointStatus, error)
 	exitHook func(ctx context.Context, tag string) core.ExitIPResult
 	addHook  func(tag string, config []byte)
+	dialHook func(ctx context.Context, tag, network, host string, port int) (net.Conn, error)
+	dialed   []string
 }
 
 func newFakeVpnGateProbe() *fakeVpnGateProbe {
@@ -63,6 +66,21 @@ func (f *fakeVpnGateProbe) CheckExitIPContext(ctx context.Context, tag string, t
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.exit[tag]
+}
+
+// DialThroughTag scripts the TCP pre-check: by default the remote
+// answers (a pipe conn the caller closes at once).
+func (f *fakeVpnGateProbe) DialThroughTag(ctx context.Context, tag, network, host string, port int, timeout time.Duration) (net.Conn, error) {
+	f.mu.Lock()
+	f.dialed = append(f.dialed, tag+" "+network+" "+host)
+	hook := f.dialHook
+	f.mu.Unlock()
+	if hook != nil {
+		return hook(ctx, tag, network, host, port)
+	}
+	client, server := net.Pipe()
+	_ = server.Close()
+	return client, nil
 }
 
 func (f *fakeVpnGateProbe) RemoveEndpoint(tag string) error {
@@ -268,7 +286,7 @@ func TestVpnGateHealthStateMachineAndRebuild(t *testing.T) {
 		State: "error", Error: "authentication failed"}
 	vpnGateCheckTag(ctx, "vpngate-jp-1")
 	if health := vpnGateHealthSnapshot("vpngate-jp-1"); health.State != VpnGateHealthFailed ||
-		health.Error != "authentication failed" {
+		health.Error != "认证被拒" {
 		t.Fatalf("failed health = %+v", health)
 	}
 	if len(probe.removed) != 0 {

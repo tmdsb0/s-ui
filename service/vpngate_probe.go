@@ -31,7 +31,9 @@ import (
 	"errors"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/alireza0/s-ui/core"
@@ -44,21 +46,37 @@ import (
 )
 
 const (
-	// vpnGateProbeConcurrency bounds simultaneous temporary tunnels:
-	// each is a real OpenVPN handshake through WARP, and four at a
-	// time keeps the free node and the volunteer servers unhammered
-	// while a country of ~30 nodes still finishes in minutes.
-	vpnGateProbeConcurrency = 4
 	// vpnGateProbeMaxUnfiltered caps a run with no country selected.
 	vpnGateProbeMaxUnfiltered = 60
-	// vpnGateProbeReuseHealth is how fresh a materialised node's live
-	// health may be for the batch to reuse it instead of re-dialling.
+	// vpnGateProbeReuseHealth is how fresh a materialised node's
+	// failed live health may be for the batch to reuse it instead of
+	// probing the same endpoint again (self-conflict).
 	vpnGateProbeReuseHealth = 90 * time.Second
+	// vpnGateProbeReuseReadyHealth is the reuse window for a ready
+	// materialised node: the monitor re-probes ready nodes every
+	// 90s, so a ready reading inside 10 minutes is a live tunnel,
+	// not a stale promise, and re-dialling it only risks a false
+	// failure overwriting a working exit.
+	vpnGateProbeReuseReadyHealth = 10 * time.Minute
 )
 
-// Per-node bounds, variables so tests can shrink them. The wait is the
-// same 45s a node test allows a slow handshake through WARP; the exit
-// dial gets its own 15s once the tunnel is up.
+// Batch pacing, variables so tests can shrink them. Two tunnels at a
+// time, starts staggered: four simultaneous handshakes through one
+// WARP free node contended with each other and timed out in whole
+// waves of four at the old 45s deadline, including nodes that work.
+var (
+	vpnGateProbeConcurrency = 2
+	vpnGateProbeStagger     = 2500 * time.Millisecond
+	// vpnGateProbePrecheckTimeout bounds the TCP reachability
+	// pre-check through warp-free before a temporary endpoint is
+	// created.
+	vpnGateProbePrecheckTimeout = 10 * time.Second
+)
+
+// Per-node bounds, variables so tests can shrink them. The wait is
+// the same 90s a node test allows (outlasting the supervisor's 60s
+// auth-retry backoff); the exit dial gets its own 15s once the
+// tunnel is up.
 var (
 	vpnGateProbeReadyWait   = vpnGateReadyWait
 	vpnGateProbeExitTimeout = vpnGateProbeTimeout
@@ -82,6 +100,14 @@ type VpnGateProbeStatus struct {
 	Truncated       bool   `json:"truncated"`
 	Cancelled       bool   `json:"cancelled"`
 	Error           string `json:"error,omitempty"`
+	// Phase is "probe" for the first round, "retry" while failed
+	// nodes are re-probed sequentially, "done" after. Total/Done
+	// grow to include the retry round, so progress never goes
+	// backwards; RetryTotal/RetryDone break the retry round out.
+	// Additive fields: older clients ignore them.
+	Phase      string `json:"phase,omitempty"`
+	RetryTotal int    `json:"retry_total,omitempty"`
+	RetryDone  int    `json:"retry_done,omitempty"`
 }
 
 type vpnGateProbeRun struct {
@@ -208,6 +234,7 @@ func startVpnGateProbe(scheduled bool, countriesOverride []string) (*VpnGateProb
 			IntervalMinutes: cfg.ProbeIntervalMinutes,
 			AutoFailover:    cfg.AutoFailover,
 			Truncated:       truncated,
+			Phase:           "probe",
 		},
 	}
 	vpnGateProbeMu.Lock()
@@ -336,43 +363,41 @@ func recordVpnGateProbeRun(status VpnGateProbeStatus) {
 	}
 }
 
-// runVpnGateProbe is the batch scheduler: at most
-// vpnGateProbeConcurrency nodes in flight, progress counted as each
-// attempt finishes, results persisted as they land (a cancelled or
-// crashed run keeps the states it already measured).
+// vpnGateProbeAttemptKey carries the round (1 first, 2 retry) to
+// the per-node probe so its timeout text can say 待复测 vs 复测仍超时.
+type vpnGateProbeAttemptKey struct{}
+
+func vpnGateProbeAttempt(ctx context.Context) int {
+	if attempt, ok := ctx.Value(vpnGateProbeAttemptKey{}).(int); ok {
+		return attempt
+	}
+	return 0
+}
+
+// runVpnGateProbe is the batch scheduler: round one probes every
+// target at vpnGateProbeConcurrency with staggered starts; every
+// node that failed (and was not a reused materialised reading) is
+// then re-probed sequentially, one at a time with a fresh temporary
+// endpoint, because a single wave of contention or one supervisor
+// backoff gap must not brand a working node failed. Results persist
+// as they land; a cancelled run writes no failure cache.
 func runVpnGateProbe(ctx context.Context, run *vpnGateProbeRun, targets []model.VpnGateNode, materialised map[string]string) {
 	defer close(run.done)
-	sem := make(chan struct{}, vpnGateProbeConcurrency)
-	var wg sync.WaitGroup
-	for _, node := range targets {
-		if ctx.Err() != nil {
-			break
-		}
-		sem <- struct{}{}
-		if ctx.Err() != nil {
-			<-sem
-			break
-		}
-		wg.Add(1)
-		go func(node model.VpnGateNode) {
-			defer wg.Done()
-			defer func() { <-sem }()
-			result := vpnGateProbeNodeFn(ctx, node, materialised[vpnGateNodeID(node)])
-			if ctx.Err() == nil {
-				storeVpnGateProbeState(result)
-			}
-			// A cancelled attempt counts as done (the run is over)
-			// but writes no cache row: its "error" would overwrite a
-			// real measured state with the operator's cancel.
-			vpnGateProbeMu.Lock()
-			run.status.Done++
-			vpnGateProbeMu.Unlock()
-		}(node)
+	failed := runVpnGateProbeRound(ctx, run, targets, materialised, vpnGateProbeConcurrency, 1)
+	if ctx.Err() == nil && len(failed) > 0 {
+		vpnGateProbeMu.Lock()
+		run.status.Phase = "retry"
+		run.status.RetryTotal = len(failed)
+		run.status.Total += len(failed)
+		vpnGateProbeMu.Unlock()
+		recordVpnGateProbeRun(snapshotVpnGateProbeRun(run))
+		logger.Info("vpngate probe: retrying ", len(failed), " failed nodes sequentially")
+		runVpnGateProbeRound(ctx, run, failed, materialised, 1, 2)
 	}
-	wg.Wait()
 
 	vpnGateProbeMu.Lock()
 	run.status.Running = false
+	run.status.Phase = "done"
 	run.status.FinishedAt = time.Now().UTC().Format(time.RFC3339)
 	run.status.Cancelled = ctx.Err() != nil
 	status := run.status
@@ -387,6 +412,77 @@ func runVpnGateProbe(ctx context.Context, run *vpnGateProbeRun, targets []model.
 	}
 }
 
+// runVpnGateProbeRound probes targets at the given concurrency with
+// staggered starts and returns the nodes whose attempt failed and
+// may be retried (round one only; round two's return is ignored).
+func runVpnGateProbeRound(ctx context.Context, run *vpnGateProbeRun, targets []model.VpnGateNode, materialised map[string]string, concurrency, attempt int) []model.VpnGateNode {
+	if concurrency < 1 {
+		concurrency = 1
+	}
+	ctx = context.WithValue(ctx, vpnGateProbeAttemptKey{}, attempt)
+	sem := make(chan struct{}, concurrency)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var failed []model.VpnGateNode
+	var nextStart time.Time
+	for _, node := range targets {
+		if ctx.Err() != nil {
+			break
+		}
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+		}
+		if ctx.Err() != nil {
+			break
+		}
+		// Stagger starts so simultaneous handshakes do not contend
+		// for the one warp-free detour in lockstep.
+		if wait := time.Until(nextStart); wait > 0 {
+			timer := time.NewTimer(wait)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				<-sem
+			}
+			if ctx.Err() != nil {
+				break
+			}
+		}
+		nextStart = time.Now().Add(vpnGateProbeStagger)
+		wg.Add(1)
+		go func(node model.VpnGateNode) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			result := vpnGateProbeNodeFn(ctx, node, materialised[vpnGateNodeID(node)])
+			if ctx.Err() == nil {
+				// Each batch attempt is a distinct observation for
+				// the ready-cache debounce; a reused materialised
+				// reading is not (the monitor already recorded it).
+				result.countFailure = !result.reused
+				storeVpnGateProbeState(result)
+				if result.category != VpnGateTestOK && !result.reused {
+					mu.Lock()
+					failed = append(failed, node)
+					mu.Unlock()
+				}
+			}
+			// A cancelled attempt counts as done (the run is over)
+			// but writes no cache row: its "error" would overwrite a
+			// real measured state with the operator's cancel.
+			vpnGateProbeMu.Lock()
+			run.status.Done++
+			if attempt == 2 {
+				run.status.RetryDone++
+			}
+			vpnGateProbeMu.Unlock()
+		}(node)
+	}
+	wg.Wait()
+	return failed
+}
+
 // vpnGateProbeResult is one node's measured outcome, ready to persist.
 type vpnGateProbeResult struct {
 	nodeID   string
@@ -395,48 +491,82 @@ type vpnGateProbeResult struct {
 	exitIP   string
 	latency  int
 	errText  string
+	// reused marks a materialised node's existing health reading
+	// taken over as-is: no retry, and storing it does not count as
+	// a new failure observation for the debounce.
+	reused bool
+	// countFailure marks a distinct failed observation for the
+	// ready-cache debounce (batch attempts, single-node tests).
+	// Monitor repeats leave it false and are time-throttled.
+	countFailure bool
 }
 
-// probeVpnGatePoolNode really dials one pool node. A materialised node
-// reuses its live health when fresh and otherwise probes through its
-// own endpoint tag; any other node gets a temporary endpoint (same
+// probeVpnGatePoolNode really dials one pool node. A materialised
+// node reuses its health when it is a recent ready (10 minutes) or a
+// fresh failed reading, and otherwise probes through its own
+// endpoint tag; any other node is pre-checked for TCP reachability
+// through warp-free, then gets a temporary endpoint (same
 // construction as a materialised one) that is removed before return.
 func probeVpnGatePoolNode(ctx context.Context, node model.VpnGateNode, materialisedTag string) vpnGateProbeResult {
 	result := vpnGateProbeResult{nodeID: vpnGateNodeID(node), country: node.CountryShort}
+	attempt := vpnGateProbeAttempt(ctx)
 	probe := vpnGateCore()
 	if probe == nil || !probe.IsRunning() {
 		result.category = VpnGateTestError
-		result.errText = "core not running"
+		result.errText = "核心未运行"
 		return result
 	}
 
 	tag := materialisedTag
 	if tag != "" {
-		if health := vpnGateHealthSnapshot(tag); health.LastCheck != "" &&
-			(health.State == VpnGateHealthReady || health.State == VpnGateHealthFailed) &&
-			time.Since(parseVpnGateHealthTime(health.LastCheck)) < vpnGateProbeReuseHealth {
-			// Already measured moments ago by the monitor/prewarm:
-			// reuse it instead of dialling the same tunnel again.
-			result.category = health.Category
-			if result.category == "" {
-				if health.State == VpnGateHealthReady {
-					result.category = VpnGateTestOK
-				} else {
-					result.category = classifyVpnGateFailure(health.Error)
+		if health := vpnGateHealthSnapshot(tag); health.LastCheck != "" {
+			age := time.Since(parseVpnGateHealthTime(health.LastCheck))
+			reuse := (health.State == VpnGateHealthReady && age < vpnGateProbeReuseReadyHealth) ||
+				(health.State == VpnGateHealthFailed && age < vpnGateProbeReuseHealth)
+			if reuse {
+				// Already measured by the monitor/prewarm: reuse it
+				// instead of dialling the same tunnel again and
+				// risking a self-inflicted false failure.
+				result.category = health.Category
+				if result.category == "" {
+					if health.State == VpnGateHealthReady {
+						result.category = VpnGateTestOK
+					} else {
+						result.category = classifyVpnGateFailure(health.Error)
+					}
 				}
+				result.exitIP = health.ExitIP
+				result.latency = health.LatencyMs
+				result.errText = vpnGateFailureText(result.category, attempt)
+				result.reused = true
+				return result
 			}
-			result.exitIP = health.ExitIP
-			result.latency = health.LatencyMs
-			result.errText = health.Error
-			return result
+		}
+		// Live health unknown/stale but the persisted cache has a
+		// recent ready (panel restarted, monitor has not re-probed
+		// yet): that reading is still the node's measured state.
+		if cached, ok := vpnGateCachedReadyResult(result.nodeID); ok {
+			cached.country = result.country
+			return cached
 		}
 	} else {
+		if vpnGatePrecheckUnreachable(ctx, probe, node) {
+			result.category = VpnGateTestUnreachable
+			result.errText = vpnGateFailureText(VpnGateTestUnreachable, attempt)
+			return result
+		}
+		if ctx.Err() != nil {
+			result.category = VpnGateTestError
+			result.errText = vpnGateFailureText(VpnGateTestError, attempt)
+			return result
+		}
 		tag = vpnGateProbeEndpointTag(result.nodeID)
 		node.Tag = tag
 		endpoint, err := vpnGateEndpoint(node)
 		if err != nil {
+			logger.Warning("vpngate probe: build endpoint for ", result.nodeID, ": ", err)
 			result.category = VpnGateTestError
-			result.errText = err.Error()
+			result.errText = vpnGateFailureText(VpnGateTestError, attempt)
 			return result
 		}
 		ext, _ := json.Marshal(map[string]string{"managed": "vpngate-probe", "node_id": result.nodeID})
@@ -444,12 +574,13 @@ func probeVpnGatePoolNode(ctx context.Context, node model.VpnGateNode, materiali
 		config, err := endpoint.MarshalJSON()
 		if err != nil {
 			result.category = VpnGateTestError
-			result.errText = err.Error()
+			result.errText = vpnGateFailureText(VpnGateTestError, attempt)
 			return result
 		}
 		if err := probe.AddEndpoint(config); err != nil {
+			logger.Warning("vpngate probe: add temporary endpoint ", tag, ": ", err)
 			result.category = VpnGateTestError
-			result.errText = "add temporary probe endpoint: " + err.Error()
+			result.errText = "探测冲突"
 			return result
 		}
 		defer func() {
@@ -471,32 +602,34 @@ func probeVpnGatePoolNode(ctx context.Context, node model.VpnGateNode, materiali
 			if result.category == VpnGateTestError {
 				result.category = VpnGateTestAuthFailed
 			}
-			result.errText = terminal.Reason
+			result.errText = vpnGateFailureText(result.category, attempt)
 			if materialisedTag != "" {
-				recordVpnGateFailure(tag, terminal.Reason)
+				recordVpnGateFailureOpts(tag, terminal.Reason, false, false)
 			}
 		case errors.Is(err, core.ErrEndpointWaitTimeout):
 			result.category = VpnGateTestTimeout
-			result.errText = "still connecting after " + vpnGateProbeReadyWait.String() +
-				" (handshake/authentication not completing; the node may be down, full, or refusing the login)"
+			result.errText = vpnGateFailureText(VpnGateTestTimeout, attempt)
 			if materialisedTag != "" {
+				// Display connecting (a ready reading is kept), but
+				// do not count this towards failover death: one
+				// batch probe, even with its retry, is one episode
+				// and the monitor owns the death counter.
 				recordVpnGateConnecting(tag)
-				noteVpnGateFailureObservation(tag)
 			}
 		default: // cancelled
 			result.category = VpnGateTestError
-			result.errText = err.Error()
+			result.errText = vpnGateFailureText(VpnGateTestError, attempt)
 		}
 		return result
 	}
 	if !status.Found || !status.IsOpenVPN {
 		result.category = VpnGateTestError
-		result.errText = "endpoint " + tag + " is not in the running core"
+		result.errText = "探测冲突/核心异常"
 		return result
 	}
 	exit := probe.CheckExitIPContext(ctx, tag, vpnGateProbeExitTimeout)
 	if materialisedTag != "" {
-		recordVpnGateProbe(tag, exit)
+		recordVpnGateProbeOpts(tag, exit, vpnGateRecordOptions{})
 	}
 	result.exitIP = exit.IP
 	result.latency = int(exit.Delay)
@@ -504,11 +637,74 @@ func probeVpnGatePoolNode(ctx context.Context, node model.VpnGateNode, materiali
 		result.category = VpnGateTestOK
 	} else {
 		result.category = classifyVpnGateFailure(exit.Error)
-		result.errText = exit.Error
+		result.errText = vpnGateFailureText(result.category, attempt)
 		result.exitIP = ""
 		result.latency = 0
 	}
 	return result
+}
+
+// vpnGateCachedReadyResult returns a reused ok result when the
+// persisted probe cache holds a ready reading inside the ready
+// reuse window.
+func vpnGateCachedReadyResult(nodeID string) (vpnGateProbeResult, bool) {
+	db := database.GetDB()
+	if db == nil || !db.Migrator().HasTable(&model.VpnGateProbeState{}) {
+		return vpnGateProbeResult{}, false
+	}
+	var row model.VpnGateProbeState
+	if err := db.Where("node_id = ?", nodeID).Limit(1).Find(&row).Error; err != nil ||
+		row.NodeID != nodeID || row.State != VpnGateHealthReady ||
+		row.Category != VpnGateTestOK || row.LastCheck <= 0 ||
+		time.Since(time.Unix(row.LastCheck, 0)) >= vpnGateProbeReuseReadyHealth {
+		return vpnGateProbeResult{}, false
+	}
+	return vpnGateProbeResult{
+		nodeID: nodeID, category: VpnGateTestOK,
+		exitIP: row.ExitIP, latency: row.LatencyMs, reused: true,
+	}, true
+}
+
+// vpnGatePrecheckUnreachable is the fast first stage for a
+// non-materialised node: for a TCP remote, dial server:port through
+// warp-free (the same detour the temporary endpoint would use --
+// never a direct dial from the panel, which would leak the server's
+// address and judge a different path) and close at once. Only a
+// definite refusal/no-route/DNS failure marks the node unreachable
+// without a tunnel attempt; a timeout, reset or any other ambiguous
+// error is uncertain and falls through to the full tunnel judgement, and
+// UDP remotes have no connection semantics to pre-check, so they
+// always go straight to the tunnel.
+func vpnGatePrecheckUnreachable(ctx context.Context, probe vpnGateCoreProbe, node model.VpnGateNode) bool {
+	parsed, err := parseVpnGateOpenVPN(node.OpenVPNConfig)
+	if err != nil || !strings.HasPrefix(strings.ToLower(parsed.Network), "tcp") {
+		return false
+	}
+	conn, err := probe.DialThroughTag(ctx, FreeNodeTag, "tcp", parsed.Server, parsed.Port,
+		vpnGateProbePrecheckTimeout)
+	if err == nil {
+		_ = conn.Close()
+		return false
+	}
+	if ctx.Err() != nil {
+		return false
+	}
+	if errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.EHOSTUNREACH) ||
+		errors.Is(err, syscall.ENETUNREACH) {
+		return true
+	}
+	text := strings.ToLower(err.Error())
+	for _, definite := range []string{
+		"connection refused", "no route to host", "network is unreachable",
+		"host is unreachable", "no such host", "name or service not known",
+	} {
+		if strings.Contains(text, definite) {
+			return true
+		}
+	}
+	// Uncertain (timeout/reset/generic proxy error): not a failure.
+	logger.Info("vpngate probe: precheck inconclusive for ", vpnGateNodeID(node), ": ", err)
+	return false
 }
 
 // vpnGateProbeEndpointTag derives a temporary endpoint's tag from the
@@ -519,34 +715,28 @@ func vpnGateProbeEndpointTag(nodeID string) string {
 	return vpnGateTagPrefix + "probe-" + hex.EncodeToString(sum[:8])
 }
 
-// noteVpnGateFailureObservation counts one failed observation (a batch
-// probe timeout on a materialised node) towards death, without
-// touching the displayed health.
-func noteVpnGateFailureObservation(tag string) {
-	entry := vpnGateHealthEntryFor(tag)
-	vpnGateHealthMu.Lock()
-	entry.consecFailures++
-	vpnGateHealthMu.Unlock()
-}
-
 // --- persisted probe cache ---------------------------------------------------
 
 var vpnGateProbeCacheMu sync.Mutex
 
-// storeVpnGateProbeState upserts one measured result. Writes are
-// serialised: four probe workers finishing together must not contend
-// for the SQLite write lock. A repeat of the same category+error
-// inside a minute is skipped -- the health monitor reports a terminal
-// node every tick, and its cache row does not need rewriting at that
-// cadence (the last_check would also never age into stale).
+// storeVpnGateProbeState upserts one measured result, debounced
+// against a ready cache: an ok result writes ready at once and
+// clears any pending failure; a failure against a ready row only
+// records a pending failure (count/time/category) and keeps the
+// ready state, exit IP and last-ok time, and only a second
+// consecutive failure degrades the row to failed. One bad wave --
+// contention, a supervisor backoff gap, a restarting volunteer
+// server -- must not flip a working node to failed (and out of the
+// failover candidate pool); the batch retry is the second
+// observation, so a node that fails both rounds does degrade.
+// Writes are serialised against the SQLite write lock. Monitor
+// repeats of the same pending failure inside a minute do not count
+// again (countFailure marks the distinct observations: batch
+// attempts and single-node tests).
 func storeVpnGateProbeState(result vpnGateProbeResult) {
 	db := database.GetDB()
 	if db == nil || !db.Migrator().HasTable(&model.VpnGateProbeState{}) {
 		return
-	}
-	state := VpnGateHealthFailed
-	if result.category == VpnGateTestOK {
-		state = VpnGateHealthReady
 	}
 	now := time.Now().Unix()
 	vpnGateProbeCacheMu.Lock()
@@ -557,23 +747,60 @@ func storeVpnGateProbeState(result vpnGateProbeResult) {
 		logger.Warning("vpngate probe: read cache for ", result.nodeID, ": ", err)
 		return
 	}
-	if existing.NodeID == result.nodeID &&
-		existing.Category == result.category && existing.Error == result.errText &&
-		existing.ExitIP == result.exitIP && existing.LatencyMs == result.latency &&
-		now-existing.LastCheck < 60 {
+	exists := existing.NodeID == result.nodeID
+
+	if result.category == VpnGateTestOK {
+		if exists && existing.Category == VpnGateTestOK && existing.PendingFailures == 0 &&
+			existing.ExitIP == result.exitIP && existing.LatencyMs == result.latency &&
+			now-existing.LastCheck < 60 {
+			return
+		}
+		row := model.VpnGateProbeState{
+			NodeID: result.nodeID, CountryShort: result.country,
+			State: VpnGateHealthReady, Category: VpnGateTestOK,
+			ExitIP: result.exitIP, LatencyMs: result.latency,
+			LastCheck: now,
+		}
+		if exists {
+			row.Id = existing.Id
+			err = db.Save(&row).Error
+		} else {
+			err = db.Create(&row).Error
+		}
+		if err != nil {
+			logger.Warning("vpngate probe: store cache for ", result.nodeID, ": ", err)
+		}
 		return
 	}
-	row := model.VpnGateProbeState{
-		NodeID:       result.nodeID,
-		CountryShort: result.country,
-		State:        state,
-		Category:     result.category,
-		ExitIP:       result.exitIP,
-		LatencyMs:    result.latency,
-		Error:        result.errText,
-		LastCheck:    now,
+
+	// Failure.
+	if exists && existing.State == VpnGateHealthReady {
+		if !result.countFailure && existing.PendingFailures > 0 &&
+			existing.PendingCategory == result.category &&
+			now-existing.PendingFailureAt < 60 {
+			return // monitor repeat of the same pending failure
+		}
+		pending := existing.PendingFailures + 1
+		if pending < 2 {
+			existing.PendingFailures = pending
+			existing.PendingFailureAt = now
+			existing.PendingCategory = result.category
+			if err := db.Save(&existing).Error; err != nil {
+				logger.Warning("vpngate probe: store pending failure for ", result.nodeID, ": ", err)
+			}
+			return
+		}
+		// Second consecutive failure: degrade below.
+	} else if exists && existing.Category == result.category &&
+		existing.Error == result.errText && now-existing.LastCheck < 60 {
+		return // same failed state re-reported inside a minute
 	}
-	if existing.NodeID == result.nodeID {
+	row := model.VpnGateProbeState{
+		NodeID: result.nodeID, CountryShort: result.country,
+		State: VpnGateHealthFailed, Category: result.category,
+		Error: result.errText, LastCheck: now,
+	}
+	if exists {
 		row.Id = existing.Id
 		err = db.Save(&row).Error
 	} else {
@@ -613,11 +840,15 @@ func vpnGateProbeHealth(row model.VpnGateProbeState, cfg *VpnGateConfig, now tim
 		interval = vpnGateDefaultProbeIntervalMinutes
 	}
 	health := VpnGateHealth{
-		State:     row.State,
-		Category:  row.Category,
-		ExitIP:    row.ExitIP,
-		LatencyMs: row.LatencyMs,
-		Error:     row.Error,
+		State:           row.State,
+		Category:        row.Category,
+		ExitIP:          row.ExitIP,
+		LatencyMs:       row.LatencyMs,
+		Error:           row.Error,
+		PendingFailures: row.PendingFailures,
+	}
+	if row.State == VpnGateHealthReady && row.PendingFailures > 0 {
+		health.Error = "单次探测失败，待复测确认"
 	}
 	if row.LastCheck > 0 {
 		health.LastCheck = time.Unix(row.LastCheck, 0).UTC().Format(time.RFC3339)
@@ -686,6 +917,10 @@ func vpnGateMaterialisedNodeTags(nodes []model.VpnGateNode, endpoints []model.En
 // its node. Unknown tags (a group tag whose node left the pool) record
 // nothing.
 func recordVpnGateProbeCacheForTag(tag, category, exitIP string, latency int, errText string) {
+	recordVpnGateProbeCacheForTagCounted(tag, category, exitIP, latency, errText, false)
+}
+
+func recordVpnGateProbeCacheForTagCounted(tag, category, exitIP string, latency int, errText string, countFailure bool) {
 	db := database.GetDB()
 	if db == nil || tag == "" || !db.Migrator().HasTable(&model.VpnGateProbeState{}) {
 		return
@@ -697,6 +932,7 @@ func recordVpnGateProbeCacheForTag(tag, category, exitIP string, latency int, er
 	storeVpnGateProbeState(vpnGateProbeResult{
 		nodeID: nodeID, country: country, category: category,
 		exitIP: exitIP, latency: latency, errText: errText,
+		countFailure: countFailure,
 	})
 }
 

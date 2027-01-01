@@ -141,6 +141,7 @@ func (s *VpnGateService) testVpnGateSingleNode(ctx context.Context, selector Vpn
 	// it back to the row, never the temporary endpoint's tag.
 	result := vpnGateProbeNodeFn(ctx, *node, "")
 	if ctx.Err() == nil {
+		result.countFailure = !result.reused
 		storeVpnGateProbeState(result)
 	}
 	return []VpnGateNodeTest{{
@@ -2010,9 +2011,9 @@ func (s *VpnGateService) TestVpnGate(ctx context.Context) (*VpnGateTest, error) 
 	probe := vpnGateCore()
 	switch {
 	case probe == nil || !probe.IsRunning():
-		test.Error = "core not running"
+		test.Error = "核心未运行"
 	case exitOutbound.Type == "block":
-		test.Error = "no VPN Gate node is selected; the exit is block (fail-closed)"
+		test.Error = "未选择节点"
 	default:
 		status, err := s.GetVpnGatePool()
 		if err != nil {
@@ -2032,7 +2033,7 @@ func (s *VpnGateService) TestVpnGate(ctx context.Context) (*VpnGateTest, error) 
 			test.Category = VpnGateTestOK
 		} else {
 			test.Category = classifyVpnGateFailure(exit.Error)
-			test.Error = exit.Error
+			test.Error = vpnGateFailureText(test.Category, 0)
 		}
 	}
 	vpnGateTestMu.Lock()
@@ -2054,7 +2055,7 @@ type vpnGateWaitFailure struct {
 func waitAnyVpnGateReady(ctx context.Context, selected []VpnGateSelectedNode) *vpnGateWaitFailure {
 	probe := vpnGateCore()
 	if probe == nil || len(selected) == 0 {
-		return &vpnGateWaitFailure{VpnGateTestError, "no selected VPN Gate node to wait for"}
+		return &vpnGateWaitFailure{VpnGateTestError, "未选择节点"}
 	}
 	type outcome struct {
 		status core.EndpointStatus
@@ -2087,21 +2088,20 @@ func waitAnyVpnGateReady(ctx context.Context, selected []VpnGateSelectedNode) *v
 		}
 	}
 	if ctx.Err() != nil {
-		return &vpnGateWaitFailure{VpnGateTestError, ctx.Err().Error()}
+		return &vpnGateWaitFailure{VpnGateTestError, vpnGateFailureText(VpnGateTestError, 0)}
 	}
 	if timedOut {
 		return &vpnGateWaitFailure{VpnGateTestTimeout,
-			"still connecting after " + vpnGateReadyWait.String() +
-				" (handshake/authentication not completing; the node may be down, full, or refusing the login)"}
+			vpnGateFailureText(VpnGateTestTimeout, 0)}
 	}
 	if terminal != nil {
 		category := classifyVpnGateFailure(terminal.Reason)
 		if category == VpnGateTestError {
 			category = VpnGateTestAuthFailed
 		}
-		return &vpnGateWaitFailure{category, terminal.Reason}
+		return &vpnGateWaitFailure{category, vpnGateFailureText(category, 0)}
 	}
-	return &vpnGateWaitFailure{VpnGateTestError, "no selected endpoint is in the running core; refresh the pool"}
+	return &vpnGateWaitFailure{VpnGateTestError, "探测冲突/核心异常"}
 }
 
 // VpnGateNodeTest is one selected node's real dial result. The pool

@@ -3,10 +3,12 @@ package core
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/netip"
+	"strconv"
 	"strings"
 	"time"
 
@@ -24,6 +26,29 @@ type ExitIPResult struct {
 	IP    string
 	Delay uint16 // milliseconds for the whole request, dial included
 	Error string
+}
+
+// DialThroughTag dials host:port through the outbound (or endpoint)
+// named tag, so a caller can test reachability along the same detour
+// real traffic would take (the VPN Gate probe pre-checks a node's TCP
+// remote through warp-free this way instead of dialling it directly
+// from the panel process, which would leak the server's own address
+// to the volunteer server and judge a different path). The caller
+// owns and closes the connection; nothing is sent on it.
+func (c *Core) DialThroughTag(ctx context.Context, tag, network, host string, port int, timeout time.Duration) (net.Conn, error) {
+	box, err := c.running()
+	if err != nil {
+		return nil, err
+	}
+	ob, ok := box.outbound.Outbound(tag)
+	if !ok {
+		return nil, errors.New("outbound not found")
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	stop := context.AfterFunc(box.scope.Context(), cancel)
+	defer stop()
+	return ob.DialContext(ctx, network, M.ParseSocksaddrHostPortStr(host, strconv.Itoa(port)))
 }
 
 // CheckExitIP dials ExitIPURL through the outbound (or endpoint) named tag

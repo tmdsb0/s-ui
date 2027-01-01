@@ -29,6 +29,7 @@ package service
 import (
 	"context"
 	"errors"
+	"net"
 	"os"
 	"strings"
 	"sync"
@@ -61,6 +62,10 @@ type VpnGateHealth struct {
 	LastCheck string `json:"last_check"`
 	Error     string `json:"error"`
 	Stale     bool   `json:"stale"`
+	// PendingFailures is the debounce count on a ready cached row:
+	// failed probes recorded against it that have not (yet) degraded
+	// it to failed. Zero for live health and clean rows.
+	PendingFailures int `json:"pending_failures,omitempty"`
 }
 
 const (
@@ -81,10 +86,14 @@ const (
 
 const (
 	// vpnGateReadyWait bounds how long a node test waits for the tunnel
-	// before dialling. A volunteer server reached through WARP can take
-	// tens of seconds to handshake; 45s covers a slow handshake plus a
-	// supervisor retry or two without hanging the page forever.
-	vpnGateReadyWait = 45 * time.Second
+	// before dialling. It must outlast the supervisor's auth_retry
+	// nointeract backoff, which can reach 60s between attempts: the
+	// old 45s expired inside that gap, so whole waves of batch-probe
+	// nodes timed out together at exactly 45s even when the next
+	// retry would have connected. 90s covers a full backoff plus a
+	// handshake. A single-node test therefore waits up to ~105s with
+	// the exit dial; the UI shows it as an in-progress test.
+	vpnGateReadyWait = 90 * time.Second
 	// vpnGateProbeTimeout bounds the exit-IP dial once the tunnel is up.
 	vpnGateProbeTimeout = 15 * time.Second
 	// The monitor re-reads endpoint state on this cadence; a ready node
@@ -104,6 +113,7 @@ type vpnGateCoreProbe interface {
 	OpenVPNEndpointStatus(tag string) core.EndpointStatus
 	WaitEndpointReady(ctx context.Context, tag string, timeout time.Duration) (core.EndpointStatus, error)
 	CheckExitIPContext(ctx context.Context, tag string, timeout time.Duration) core.ExitIPResult
+	DialThroughTag(ctx context.Context, tag, network, host string, port int, timeout time.Duration) (net.Conn, error)
 	RemoveEndpoint(tag string) error
 	AddEndpoint(config []byte) error
 	ReplaceOutbound(oldTag string, config []byte) error
@@ -206,6 +216,24 @@ func vpnGateHealthEntryFor(tag string) *vpnGateHealthEntry {
 // tracking and clears any failover alert on the pins using this tag; a
 // failure is one consecutive-failure observation towards death.
 func recordVpnGateProbe(tag string, exit core.ExitIPResult) {
+	recordVpnGateProbeOpts(tag, exit, vpnGateRecordOptions{countDeath: true, writeCache: true})
+}
+
+// vpnGateRecordOptions separates the three side effects of recording
+// a materialised node's outcome. A batch probe updates the displayed
+// health only: it must not move the failover death counter (first
+// attempt plus retry would count one episode twice; the monitor
+// owns that counter) and must not write the probe cache (the batch
+// scheduler stores the attempt itself, with its attempt text, so
+// one attempt counts once towards the ready-cache debounce). A
+// single-node test writes the cache as a distinct observation.
+type vpnGateRecordOptions struct {
+	countDeath        bool
+	writeCache        bool
+	countCacheFailure bool
+}
+
+func recordVpnGateProbeOpts(tag string, exit core.ExitIPResult, opts vpnGateRecordOptions) {
 	entry := vpnGateHealthEntryFor(tag)
 	vpnGateHealthMu.Lock()
 	entry.health.LastCheck = time.Now().UTC().Format(time.RFC3339)
@@ -230,12 +258,17 @@ func recordVpnGateProbe(tag string, exit core.ExitIPResult) {
 		entry.health.Category = classifyVpnGateFailure(exit.Error)
 		entry.health.ExitIP = ""
 		entry.health.LatencyMs = 0
-		entry.health.Error = exit.Error
-		entry.consecFailures++
+		entry.health.Error = vpnGateFailureText(entry.health.Category, 0)
+		if opts.countDeath {
+			entry.consecFailures++
+		}
 	}
 	category := entry.health.Category
 	vpnGateHealthMu.Unlock()
-	recordVpnGateProbeCacheForTag(tag, category, exit.IP, int(exit.Delay), exit.Error)
+	if opts.writeCache {
+		recordVpnGateProbeCacheForTagCounted(tag, category, exit.IP, int(exit.Delay),
+			vpnGateFailureText(category, 0), opts.countCacheFailure)
+	}
 	if exit.OK {
 		clearVpnGateAlertsForTag(tag)
 	}
@@ -290,6 +323,34 @@ func classifyVpnGateFailure(errorText string) string {
 	}
 }
 
+// vpnGateFailureText is the short Chinese operator-facing text for a
+// failure category. Raw kernel/dial errors are English, long, and
+// carry addresses; they belong in the log, not in errText/health
+// error. attempt distinguishes a batch probe's first timeout (a
+// sequential retry follows) from the retry's own timeout; 0 is a
+// single test/monitor observation with no scheduled retry.
+func vpnGateFailureText(category string, attempt int) string {
+	switch category {
+	case VpnGateTestOK:
+		return ""
+	case VpnGateTestTimeout:
+		switch attempt {
+		case 1:
+			return "握手超时，待复测"
+		case 2:
+			return "握手超时，复测仍超时"
+		default:
+			return "握手超时"
+		}
+	case VpnGateTestAuthFailed:
+		return "认证被拒"
+	case VpnGateTestUnreachable:
+		return "无响应"
+	default:
+		return "探测冲突/核心异常"
+	}
+}
+
 // --- node test --------------------------------------------------------------
 
 // testVpnGateNode waits for one node's tunnel, then dials through it
@@ -302,11 +363,11 @@ func testVpnGateNode(ctx context.Context, node VpnGateSelectedNode) VpnGateNodeT
 	switch {
 	case node.Tag == "":
 		result.Category = VpnGateTestError
-		result.Error = "node not materialised; enable the pool, configure warp-free and refresh first"
+		result.Error = "探测冲突/核心异常"
 		return result
 	case probe == nil || !probe.IsRunning():
 		result.Category = VpnGateTestError
-		result.Error = "core not running"
+		result.Error = "核心未运行"
 		return result
 	}
 
@@ -319,12 +380,11 @@ func testVpnGateNode(ctx context.Context, node VpnGateSelectedNode) VpnGateNodeT
 			if result.Category == VpnGateTestError {
 				result.Category = VpnGateTestAuthFailed
 			}
-			result.Error = terminal.Reason
-			recordVpnGateFailure(node.Tag, terminal.Reason)
+			result.Error = vpnGateFailureText(result.Category, 0)
+			recordVpnGateFailureOpts(node.Tag, terminal.Reason, true, true)
 		case errors.Is(err, core.ErrEndpointWaitTimeout):
 			result.Category = VpnGateTestTimeout
-			result.Error = "still connecting after " + vpnGateReadyWait.String() +
-				" (handshake/authentication not completing; the node may be down, full, or refusing the login)"
+			result.Error = vpnGateFailureText(VpnGateTestTimeout, 0)
 			recordVpnGateConnecting(node.Tag)
 		default: // context cancelled by the caller
 			result.Category = VpnGateTestError
@@ -334,12 +394,13 @@ func testVpnGateNode(ctx context.Context, node VpnGateSelectedNode) VpnGateNodeT
 	}
 	if !status.Found || !status.IsOpenVPN {
 		result.Category = VpnGateTestError
-		result.Error = "endpoint " + node.Tag + " is not in the running core; refresh the pool"
+		result.Error = "探测冲突/核心异常"
 		return result
 	}
 
 	exit := probe.CheckExitIPContext(ctx, node.Tag, vpnGateProbeTimeout)
-	recordVpnGateProbe(node.Tag, exit)
+	recordVpnGateProbeOpts(node.Tag, exit,
+		vpnGateRecordOptions{countDeath: true, writeCache: true, countCacheFailure: true})
 	result.OK = exit.OK
 	result.ExitIP = exit.IP
 	result.DelayMs = exit.Delay
@@ -348,12 +409,16 @@ func testVpnGateNode(ctx context.Context, node VpnGateSelectedNode) VpnGateNodeT
 		result.Category = VpnGateTestOK
 	} else {
 		result.Category = classifyVpnGateFailure(exit.Error)
-		result.Error = exit.Error
+		result.Error = vpnGateFailureText(result.Category, 0)
 	}
 	return result
 }
 
 func recordVpnGateFailure(tag, errorText string) {
+	recordVpnGateFailureOpts(tag, errorText, true, false)
+}
+
+func recordVpnGateFailureOpts(tag, errorText string, writeCache, countCacheFailure bool) {
 	entry := vpnGateHealthEntryFor(tag)
 	category := classifyVpnGateFailure(errorText)
 	if category == VpnGateTestError {
@@ -364,7 +429,7 @@ func recordVpnGateFailure(tag, errorText string) {
 	entry.health.Category = category
 	entry.health.ExitIP = ""
 	entry.health.LatencyMs = 0
-	entry.health.Error = errorText
+	entry.health.Error = vpnGateFailureText(category, 0)
 	entry.health.Stale = false
 	entry.health.LastCheck = time.Now().UTC().Format(time.RFC3339)
 	if !entry.terminalCounted {
@@ -375,7 +440,10 @@ func recordVpnGateFailure(tag, errorText string) {
 		}
 	}
 	vpnGateHealthMu.Unlock()
-	recordVpnGateProbeCacheForTag(tag, category, "", 0, errorText)
+	if writeCache {
+		recordVpnGateProbeCacheForTagCounted(tag, category, "", 0,
+			vpnGateFailureText(category, 0), countCacheFailure)
+	}
 }
 
 func recordVpnGateConnecting(tag string) {
@@ -597,7 +665,7 @@ func vpnGateCheckTag(ctx context.Context, tag string) {
 		entry.health.Category = category
 		entry.health.ExitIP = ""
 		entry.health.LatencyMs = 0
-		entry.health.Error = status.Error
+		entry.health.Error = vpnGateFailureText(category, 0)
 		entry.health.Stale = false
 		entry.health.LastCheck = now.UTC().Format(time.RFC3339)
 		if !entry.terminalCounted {
@@ -613,7 +681,7 @@ func vpnGateCheckTag(ctx context.Context, tag string) {
 		}
 		due := !now.Before(entry.nextRebuild)
 		vpnGateHealthMu.Unlock()
-		recordVpnGateProbeCacheForTag(tag, category, "", 0, status.Error)
+		recordVpnGateProbeCacheForTag(tag, category, "", 0, vpnGateFailureText(category, 0))
 		if vpnGateAttemptFailover(tag, "terminal endpoint failure: "+status.Error) {
 			return
 		}
@@ -631,8 +699,7 @@ func vpnGateCheckTag(ctx context.Context, tag string) {
 		if stuck {
 			entry.health.State = VpnGateHealthFailed
 			entry.health.Category = VpnGateTestTimeout
-			entry.health.Error = "still connecting after " + connectingFor.Round(time.Second).String() +
-				" (handshake/authentication not completing; supervisor keeps retrying)"
+			entry.health.Error = vpnGateFailureText(VpnGateTestTimeout, 0)
 			entry.health.Stale = false
 			entry.health.LastCheck = now.UTC().Format(time.RFC3339)
 			if !entry.connectingCounted {
@@ -643,7 +710,7 @@ func vpnGateCheckTag(ctx context.Context, tag string) {
 			entry.health.State = VpnGateHealthConnecting
 			entry.health.Category = ""
 			if status.State == "auth-pending" {
-				entry.health.Error = "waiting for authentication"
+				entry.health.Error = "等待认证"
 			} else {
 				entry.health.Error = ""
 			}
@@ -693,7 +760,7 @@ func vpnGateRebuildTag(tag, reason string) {
 		entry.failures++
 		entry.nextRebuild = time.Now().Add(vpnGateRebuildBackoff(entry.failures))
 		entry.health.State = VpnGateHealthFailed
-		entry.health.Error = "rebuild failed: " + err.Error()
+		entry.health.Error = "探测冲突/核心异常"
 		entry.health.LastCheck = time.Now().UTC().Format(time.RFC3339)
 		vpnGateHealthMu.Unlock()
 		logger.Warning("vpngate health: rebuild ", tag, " failed: ", err)
