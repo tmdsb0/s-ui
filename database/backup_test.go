@@ -39,6 +39,8 @@ func seedEveryTable(t *testing.T) {
 		&model.InboundExit{InboundTag: "in-1", ExitTag: "direct"},
 		&model.ClientExit{ClientName: "someone", Exit: "direct"},
 		&model.VpnGateNode{Hostname: "vpn-example", IP: "203.0.113.1", CountryShort: "JP"},
+		&model.VpnGateProbeState{NodeID: "vpn-example|203.0.113.1", CountryShort: "JP", State: "ready", Category: "ok", LastCheck: 1},
+		&model.VpnGateExitSwitch{Scope: "client", ClientName: "someone", FromNodeID: "vpn-example|203.0.113.1", ToNodeID: "vpn-example-2|203.0.113.2", Country: "JP", Reason: "judged dead", CreatedAt: 1},
 		&model.Session{Token: "a-session", Username: "admin", Expiry: 1},
 	}
 	for _, row := range rows {

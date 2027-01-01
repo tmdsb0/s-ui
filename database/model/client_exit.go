@@ -25,6 +25,16 @@ type ClientExit struct {
 	Id         uint   `json:"id" form:"id" gorm:"primaryKey;autoIncrement"`
 	ClientName string `json:"client_name" form:"client_name" gorm:"unique;not null"`
 	Exit       string `json:"exit" form:"exit" gorm:"not null"`
+	// Country is the CountryShort of the pinned VPN Gate node, recorded
+	// when the pin is made (and on every automatic failover) so a
+	// same-country replacement can still be chosen after the node has
+	// left the pool. Empty for non-node pins.
+	Country string `json:"country" form:"country"`
+	// FailoverAlert is why the pinned node is dead but was not replaced
+	// (auto_failover off, or no usable same-country node): the exit
+	// fails closed and the alert says so until the node recovers, a
+	// replacement is found, or the operator re-pins. Empty otherwise.
+	FailoverAlert string `json:"failover_alert" form:"failover_alert"`
 	// UpdatedAt is unix seconds, as on Client.
 	UpdatedAt int64 `json:"updated_at" form:"updated_at" gorm:"default:0;not null"`
 }

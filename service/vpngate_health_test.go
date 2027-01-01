@@ -24,6 +24,11 @@ type fakeVpnGateProbe struct {
 	added       []string
 	replaced    []string
 	afterRemove func(tag string)
+	// Hooks for the batch-probe tests, where temporary endpoint tags
+	// are derived per node and outcomes are scripted by tag.
+	waitHook func(ctx context.Context, tag string) (core.EndpointStatus, error)
+	exitHook func(ctx context.Context, tag string) core.ExitIPResult
+	addHook  func(tag string, config []byte)
 }
 
 func newFakeVpnGateProbe() *fakeVpnGateProbe {
@@ -43,12 +48,18 @@ func (f *fakeVpnGateProbe) OpenVPNEndpointStatus(tag string) core.EndpointStatus
 }
 
 func (f *fakeVpnGateProbe) WaitEndpointReady(ctx context.Context, tag string, timeout time.Duration) (core.EndpointStatus, error) {
+	if f.waitHook != nil {
+		return f.waitHook(ctx, tag)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.status[tag], f.waitErr[tag]
 }
 
 func (f *fakeVpnGateProbe) CheckExitIPContext(ctx context.Context, tag string, timeout time.Duration) core.ExitIPResult {
+	if f.exitHook != nil {
+		return f.exitHook(ctx, tag)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.exit[tag]
@@ -71,10 +82,14 @@ func (f *fakeVpnGateProbe) AddEndpoint(config []byte) error {
 	}
 	_ = json.Unmarshal(config, &parsed)
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.added = append(f.added, parsed.Tag)
 	// The rebuilt endpoint starts connecting.
 	f.status[parsed.Tag] = core.EndpointStatus{Found: true, IsOpenVPN: true, State: "connecting"}
+	hook := f.addHook
+	f.mu.Unlock()
+	if hook != nil {
+		hook(parsed.Tag, config)
+	}
 	return nil
 }
 

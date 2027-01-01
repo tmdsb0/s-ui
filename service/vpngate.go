@@ -32,6 +32,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/alireza0/s-ui/core"
@@ -79,6 +80,16 @@ const (
 	settingVpnGateSelectionNodeID  = "vpngate_selection_node_id"
 	settingVpnGateSelectionIP      = "vpngate_selection_ip"
 	settingVpnGateSelectionCountry = "vpngate_selection_country"
+	// settingVpnGateSelectionAlert is why a dead manual pick was not
+	// replaced by same-country failover (see service/vpngate_failover.go).
+	settingVpnGateSelectionAlert = "vpngate_selection_alert"
+	// Batch probing of the whole selected-country pool and same-country
+	// automatic failover (service/vpngate_probe.go,
+	// service/vpngate_failover.go).
+	settingVpnGateProbeIntervalMinutes = "vpngate_probe_interval_minutes"
+	settingVpnGateAutoFailover         = "vpngate_auto_failover"
+	settingVpnGateProbeLastStart       = "vpngate_probe_last_start"
+	settingVpnGateProbeLastRun         = "vpngate_probe_last_run"
 )
 
 const (
@@ -86,6 +97,10 @@ const (
 	vpnGateMaxLimit            = 32
 	vpnGateDefaultRefreshHours = 6
 	vpnGateMaxRefreshHours     = 168 // one week
+	// Batch probing runs every 15 minutes by default; 0 turns the
+	// schedule off (a manual startVpnGateProbe still works).
+	vpnGateDefaultProbeIntervalMinutes = 15
+	vpnGateMaxProbeIntervalMinutes     = 1440 // one day
 )
 
 // VpnGate class values, as stored in model.VpnGateNode.Class.
@@ -97,15 +112,64 @@ const (
 
 // vpnGateClassNote is carried in every pool status so the heuristic nature
 // of the classification reaches whoever reads the API, not just this file.
+func (s *VpnGateService) testVpnGateSingleNode(ctx context.Context, selector VpnGateNodeSelector) ([]VpnGateNodeTest, error) {
+	db := database.GetDB()
+	var nodes []model.VpnGateNode
+	if err := db.Find(&nodes).Error; err != nil {
+		return nil, err
+	}
+	var node *model.VpnGateNode
+	for i := range nodes {
+		if selector.matches(nodes[i]) {
+			node = &nodes[i]
+			break
+		}
+	}
+	if node == nil {
+		return nil, common.NewError("node not in the VPN Gate pool; refresh the pool and try again")
+	}
+	var endpoints []model.Endpoint
+	if err := db.Find(&endpoints).Error; err != nil {
+		return nil, err
+	}
+	id := vpnGateNodeID(*node)
+	if tag := vpnGateMaterialisedNodeTags(nodes, endpoints)[id]; tag != "" {
+		return []VpnGateNodeTest{testVpnGateNode(ctx, VpnGateSelectedNode{ID: id, Tag: tag})}, nil
+	}
+	// Not materialised: dial it through a temporary probe endpoint.
+	// The result carries the row's own tag/id so the caller can match
+	// it back to the row, never the temporary endpoint's tag.
+	result := vpnGateProbeNodeFn(ctx, *node, "")
+	if ctx.Err() == nil {
+		storeVpnGateProbeState(result)
+	}
+	return []VpnGateNodeTest{{
+		ID:        id,
+		Tag:       node.Tag,
+		OK:        result.category == VpnGateTestOK,
+		Category:  result.category,
+		ExitIP:    result.exitIP,
+		DelayMs:   uint16(result.latency),
+		LatencyMs: result.latency,
+		Error:     result.errText,
+	}}, nil
+}
+
 const vpnGateClassNote = "class is a keyword heuristic over operator/hostname, not a verified residential/datacenter determination"
 
 // VpnGateConfig is the operator's pool configuration. Countries holds
 // ISO country codes (the list's CountryShort); empty means every country.
+// ProbeIntervalMinutes is the batch-probe schedule (0 = off, manual
+// probes still work); AutoFailover lets a dead pinned node (per-client
+// pin or the manual selection) be replaced by the lowest-latency usable
+// node of the same country instead of failing closed.
 type VpnGateConfig struct {
-	Enabled      bool     `json:"enabled"`
-	Countries    []string `json:"countries"`
-	Limit        int      `json:"limit"`
-	RefreshHours int      `json:"refresh_hours"`
+	Enabled              bool     `json:"enabled"`
+	Countries            []string `json:"countries"`
+	Limit                int      `json:"limit"`
+	RefreshHours         int      `json:"refresh_hours"`
+	ProbeIntervalMinutes int      `json:"probe_interval_minutes"`
+	AutoFailover         bool     `json:"auto_failover"`
 }
 
 // VpnGateSelection is the operator's exit selection as the status reports
@@ -119,6 +183,12 @@ type VpnGateSelection struct {
 	IP      string `json:"ip"`
 	Country string `json:"country"`
 	Online  bool   `json:"online"`
+	// LastSwitch is the most recent automatic same-country failover of
+	// the manual pick, when one has happened; Alert is set while the
+	// pick is dead but could not be replaced (auto_failover off, or no
+	// usable same-country node) and the exit fails closed.
+	LastSwitch *VpnGateSwitchInfo `json:"last_switch,omitempty"`
+	Alert      string             `json:"alert,omitempty"`
 }
 
 // vpnGateNodeID is a pool row's stable identity across refreshes: the
@@ -149,9 +219,11 @@ type VpnGateSelectedNode struct {
 	Class        string `json:"class"`
 	ClassReason  string `json:"class_reason"`
 	Tag          string `json:"tag"`
-	// Health is the node's live exit health (service/vpngate_health.go):
-	// connecting/ready/failed for a materialised node, unknown for a
-	// pool row with no endpoint behind it or while the core is stopped.
+	// Health is the node's measured exit health: the live registry for
+	// a materialised node (service/vpngate_health.go), else the
+	// persisted batch-probe cache for a pool row that was probed
+	// through a temporary endpoint (service/vpngate_probe.go, stale
+	// once older than twice the probe interval), else unknown.
 	Health VpnGateHealth `json:"health"`
 }
 
@@ -199,6 +271,10 @@ type VpnGatePoolStatus struct {
 	Note         string       `json:"note,omitempty"`
 	ClassNote    string       `json:"class_note"`
 	LastTest     *VpnGateTest `json:"last_test,omitempty"`
+	// Probe is the batch-probe summary (the same shape getVpnGateProbe
+	// returns): whether a run is in progress, its progress, and the
+	// configured interval / auto_failover switch.
+	Probe VpnGateProbeStatus `json:"probe"`
 }
 
 type VpnGateService struct {
@@ -211,6 +287,13 @@ var (
 	// A second caller is refused rather than queued, so a manual refresh
 	// pressed during a timer run says so instead of hanging.
 	vpnGateRefreshMu sync.Mutex
+
+	// vpnGateRefreshActive is set while a refresh/selection change
+	// holds vpnGateRefreshMu and is replacing the pool or restarting
+	// the core, so the batch probe (manual or scheduled) does not run
+	// into it: its temporary endpoints would die with the restart and
+	// its targets would describe the old pool.
+	vpnGateRefreshActive atomic.Bool
 
 	vpnGateTestMu   sync.Mutex
 	vpnGateLastTest *VpnGateTest
@@ -284,6 +367,9 @@ func validateVpnGateConfig(cfg *VpnGateConfig) error {
 	if cfg.RefreshHours < 1 || cfg.RefreshHours > vpnGateMaxRefreshHours {
 		return common.NewErrorf("vpngate refresh interval must be between 1 and %d hours", vpnGateMaxRefreshHours)
 	}
+	if cfg.ProbeIntervalMinutes < 0 || cfg.ProbeIntervalMinutes > vpnGateMaxProbeIntervalMinutes {
+		return common.NewErrorf("vpngate probe interval must be 0 (off) or between 1 and %d minutes", vpnGateMaxProbeIntervalMinutes)
+	}
 	return nil
 }
 
@@ -302,9 +388,11 @@ func (s *VpnGateService) GetVpnGateConfig() (*VpnGateConfig, error) {
 // it will commit with.
 func (s *VpnGateService) vpnGateConfigFrom(db *gorm.DB) (*VpnGateConfig, error) {
 	cfg := &VpnGateConfig{
-		Countries:    []string{},
-		Limit:        vpnGateDefaultLimit,
-		RefreshHours: vpnGateDefaultRefreshHours,
+		Countries:            []string{},
+		Limit:                vpnGateDefaultLimit,
+		RefreshHours:         vpnGateDefaultRefreshHours,
+		ProbeIntervalMinutes: vpnGateDefaultProbeIntervalMinutes,
+		AutoFailover:         true,
 	}
 	if value, ok, err := vpnGateSetting(db, settingVpnGateEnabled); err != nil {
 		return nil, err
@@ -333,6 +421,20 @@ func (s *VpnGateService) vpnGateConfigFrom(db *gorm.DB) (*VpnGateConfig, error) 
 			cfg.RefreshHours = hours
 		}
 	}
+	if value, ok, err := vpnGateSetting(db, settingVpnGateProbeIntervalMinutes); err != nil {
+		return nil, err
+	} else if ok {
+		if minutes, err := strconv.Atoi(value); err == nil && minutes >= 0 && minutes <= vpnGateMaxProbeIntervalMinutes {
+			cfg.ProbeIntervalMinutes = minutes
+		}
+	}
+	if value, ok, err := vpnGateSetting(db, settingVpnGateAutoFailover); err != nil {
+		return nil, err
+	} else if ok {
+		if enabled, err := strconv.ParseBool(value); err == nil {
+			cfg.AutoFailover = enabled
+		}
+	}
 	return cfg, nil
 }
 
@@ -348,10 +450,12 @@ func (s *VpnGateService) SetVpnGateConfig(cfg VpnGateConfig) (*VpnGateConfig, er
 	db := database.GetDB()
 	err := db.Transaction(func(tx *gorm.DB) error {
 		for key, value := range map[string]string{
-			settingVpnGateEnabled:      strconv.FormatBool(cfg.Enabled),
-			settingVpnGateCountries:    strings.Join(cfg.Countries, ","),
-			settingVpnGateLimit:        strconv.Itoa(cfg.Limit),
-			settingVpnGateRefreshHours: strconv.Itoa(cfg.RefreshHours),
+			settingVpnGateEnabled:              strconv.FormatBool(cfg.Enabled),
+			settingVpnGateCountries:            strings.Join(cfg.Countries, ","),
+			settingVpnGateLimit:                strconv.Itoa(cfg.Limit),
+			settingVpnGateRefreshHours:         strconv.Itoa(cfg.RefreshHours),
+			settingVpnGateProbeIntervalMinutes: strconv.Itoa(cfg.ProbeIntervalMinutes),
+			settingVpnGateAutoFailover:         strconv.FormatBool(cfg.AutoFailover),
 		} {
 			if err := setVpnGateSetting(tx, key, value); err != nil {
 				return err
@@ -1375,10 +1479,19 @@ func (s *VpnGateService) RefreshVpnGate(ctx context.Context) (*VpnGatePoolStatus
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	// A running batch probe holds temporary endpoints in the core this
+	// refresh is about to restart, against targets from the old pool:
+	// cancel it (and wait for its cleanup) rather than letting the two
+	// overlap. The probe schedule starts a fresh run when next due.
+	cancelVpnGateProbeAndWait(10 * time.Second)
 	if !vpnGateRefreshMu.TryLock() {
 		return nil, common.NewError("a VPN Gate refresh is already in progress")
 	}
-	defer vpnGateRefreshMu.Unlock()
+	vpnGateRefreshActive.Store(true)
+	defer func() {
+		vpnGateRefreshActive.Store(false)
+		vpnGateRefreshMu.Unlock()
+	}()
 
 	cfg, err := s.GetVpnGateConfig()
 	if err != nil {
@@ -1407,6 +1520,12 @@ func (s *VpnGateService) RefreshVpnGate(ctx context.Context) (*VpnGatePoolStatus
 						s.recordVpnGateError(err)
 					}
 				}
+				// Pins whose node just left the pool are dead exits:
+				// with auto_failover on, move each to the best usable
+				// same-country node the probe cache knows; without a
+				// candidate they stay offline and fail closed, with
+				// the alert recorded. Caller holds vpnGateRefreshMu.
+				failoverOfflineVpnGatePinsLocked(cfg)
 				status, statusErr := s.GetVpnGatePool()
 				if statusErr != nil {
 					return nil, statusErr
@@ -1430,7 +1549,11 @@ func (s *VpnGateService) RefreshVpnGate(ctx context.Context) (*VpnGatePoolStatus
 // nodeID (a pool row's stable id, as getVpnGatePool reports it). A manual
 // pick must be in the current pool -- pinning a node that is not there
 // would only ever fail closed -- but a pick that later leaves the pool on
-// refresh is kept, with the group block, until the operator acts here.
+// refresh, or is judged dead by the health monitor, is replaced by the
+// best usable node of the same country when auto_failover is on (and
+// recorded as a switch); with no same-country candidate, or auto_failover
+// off, it is kept with the group block, failing closed, until the
+// operator acts here.
 func (s *VpnGateService) SetVpnGateSelection(mode, nodeID string) (*VpnGatePoolStatus, error) {
 	if mode != "auto" && mode != "manual" {
 		return nil, common.NewErrorf("unknown selection mode %q: want auto or manual", mode)
@@ -1438,10 +1561,15 @@ func (s *VpnGateService) SetVpnGateSelection(mode, nodeID string) (*VpnGatePoolS
 	if mode == "manual" && strings.TrimSpace(nodeID) == "" {
 		return nil, common.NewError("manual selection requires node_id")
 	}
+	cancelVpnGateProbeAndWait(10 * time.Second)
 	if !vpnGateRefreshMu.TryLock() {
 		return nil, common.NewError("a VPN Gate refresh is already in progress")
 	}
-	defer vpnGateRefreshMu.Unlock()
+	vpnGateRefreshActive.Store(true)
+	defer func() {
+		vpnGateRefreshActive.Store(false)
+		vpnGateRefreshMu.Unlock()
+	}()
 
 	cfg, err := s.GetVpnGateConfig()
 	if err != nil {
@@ -1473,6 +1601,8 @@ func (s *VpnGateService) SetVpnGateSelection(mode, nodeID string) (*VpnGatePoolS
 	if err != nil {
 		return nil, err
 	}
+	// The operator just chose: any dead-pick alert from before is moot.
+	setVpnGateSelectionAlert("")
 	MarkUpdated()
 	if changed {
 		if restartErr := s.restartAfterVpnGate(); restartErr != nil {
@@ -1499,7 +1629,14 @@ func (s *VpnGateService) restartAfterVpnGate() error {
 		logger.Warning("vpngate: core stopped for maintenance; exit applies when it starts")
 		return nil
 	}
-	if err := s.RestartCore(); err != nil {
+	// Health probes in flight through the old core will fail for the
+	// restart, not for their node: the monitor discards results that
+	// land while this is set instead of counting them towards death.
+	vpnGateRestartGeneration.Add(1)
+	vpnGateRestarting.Store(true)
+	err := s.RestartCore()
+	vpnGateRestarting.Store(false)
+	if err != nil {
 		return err
 	}
 	// Fresh endpoints are handshaking now; wait-and-probe them in the
@@ -1735,10 +1872,27 @@ func (s *VpnGateService) GetVpnGatePool() (*VpnGatePoolStatus, error) {
 		Selected:  []VpnGateSelectedNode{},
 		ExitTag:   VpnGateExitTag,
 		ClassNote: vpnGateClassNote,
+		Probe:     vpnGateProbeStatus(cfg),
+	}
+	if sel.Manual {
+		status.Selection.LastSwitch = lastVpnGateSwitch(db, "manual", "")
+		if alert, ok, err := vpnGateSetting(db, settingVpnGateSelectionAlert); err == nil && ok {
+			status.Selection.Alert = alert
+		}
 	}
 	for _, node := range nodes {
 		status.Countries[node.CountryShort]++
 	}
+	// Every node's health: the live registry for a materialised node,
+	// else the persisted batch-probe cache (so the whole selected
+	// country shows a measured state, across restarts), else unknown.
+	var endpoints []model.Endpoint
+	if err := db.Find(&endpoints).Error; err != nil {
+		return nil, err
+	}
+	materialisedTags := vpnGateMaterialisedNodeTags(nodes, endpoints)
+	probeCache := loadVpnGateProbeCache(db)
+	now := time.Now()
 	row := func(node model.VpnGateNode) VpnGateSelectedNode {
 		id := vpnGateNodeID(node)
 		return VpnGateSelectedNode{
@@ -1756,7 +1910,7 @@ func (s *VpnGateService) GetVpnGatePool() (*VpnGatePoolStatus, error) {
 			Class:        node.Class,
 			ClassReason:  node.ClassReason,
 			Tag:          node.Tag,
-			Health:       vpnGateHealthSnapshot(node.Tag),
+			Health:       vpnGateNodeHealth(id, materialisedTags[id], probeCache, cfg, now),
 		}
 	}
 	ranked := append([]model.VpnGateNode{}, nodes...)
@@ -1787,10 +1941,6 @@ func (s *VpnGateService) GetVpnGatePool() (*VpnGatePoolStatus, error) {
 	} else if exitOutbound.Tag == VpnGateExitTag {
 		exitExists = true
 	}
-	var endpoints []model.Endpoint
-	if err := db.Find(&endpoints).Error; err != nil {
-		return nil, err
-	}
 	managed := 0
 	for _, endpoint := range endpoints {
 		if vpnGateManagedEndpoint(endpoint) {
@@ -1812,7 +1962,13 @@ func (s *VpnGateService) GetVpnGatePool() (*VpnGatePoolStatus, error) {
 		notes = append(notes, "waiting for warp-free: configure the free node first; the pool is stored but no endpoints are materialised")
 	}
 	if sel.Manual && !status.Selection.Online {
-		notes = append(notes, "manual selection "+sel.NodeID+" is no longer in the pool; exit-vpngate is block (fail-closed) and no other node is substituted -- pick another node or return to auto")
+		reason := "no usable same-country node to fail over to"
+		if !cfg.AutoFailover {
+			reason = "auto_failover is off"
+		}
+		notes = append(notes, "manual selection "+sel.NodeID+" is no longer in the pool; exit-vpngate is block (fail-closed), "+reason+" -- pick another node or return to auto")
+	} else if sel.Manual && status.Selection.Alert != "" {
+		notes = append(notes, "manual selection "+sel.NodeID+" is dead and was not replaced: "+status.Selection.Alert)
 	} else if sel.Manual {
 		notes = append(notes, "manual selection: exit-vpngate is pinned to "+sel.NodeID)
 	} else if cfg.Enabled && status.WarpFreePresent && len(selected) == 0 {
@@ -1965,13 +2121,55 @@ type VpnGateNodeTest struct {
 	Error     string `json:"error"`
 }
 
-// TestVpnGateNodes tests every selected node in parallel: wait for its
-// tunnel (up to vpnGateReadyWait, cancellable through ctx), then dial
-// for the real exit IP. A failed node is a result, not an error; only a
-// missing pool is an error.
-func (s *VpnGateService) TestVpnGateNodes(ctx context.Context) ([]VpnGateNodeTest, error) {
+// VpnGateNodeSelector names one pool node for a single-node test, by
+// any of the identities a pool row carries. All empty = every
+// selected node (the original testVpnGateNodes behaviour).
+type VpnGateNodeSelector struct {
+	NodeID   string
+	Tag      string
+	Hostname string
+	IP       string
+}
+
+func (sel VpnGateNodeSelector) empty() bool {
+	return strings.TrimSpace(sel.NodeID) == "" && strings.TrimSpace(sel.Tag) == "" &&
+		strings.TrimSpace(sel.Hostname) == "" && strings.TrimSpace(sel.IP) == ""
+}
+
+// matches reports whether node is the one the selector names. Every
+// field the selector carries must agree, so a stale row (same
+// hostname, new IP) does not silently test a different node.
+func (sel VpnGateNodeSelector) matches(node model.VpnGateNode) bool {
+	if id := strings.TrimSpace(sel.NodeID); id != "" && !strings.EqualFold(id, vpnGateNodeID(node)) {
+		return false
+	}
+	if tag := strings.TrimSpace(sel.Tag); tag != "" && tag != node.Tag {
+		return false
+	}
+	if host := strings.TrimSpace(sel.Hostname); host != "" && !strings.EqualFold(host, node.Hostname) {
+		return false
+	}
+	if ip := strings.TrimSpace(sel.IP); ip != "" && ip != node.IP {
+		return false
+	}
+	return true
+}
+
+// TestVpnGateNodes tests every selected node in parallel -- or, when
+// selector names one pool node, just that node: a materialised node
+// through its own endpoint, any other through a temporary probe
+// endpoint (the batch probe's construction, result persisted to the
+// probe cache), so a row button really dials the row it sits on
+// instead of the selected set. Each test waits for the tunnel (up to
+// vpnGateReadyWait, cancellable through ctx), then dials for the real
+// exit IP. A failed node is a result, not an error; only a missing
+// pool or an unknown selector is an error.
+func (s *VpnGateService) TestVpnGateNodes(ctx context.Context, selector VpnGateNodeSelector) ([]VpnGateNodeTest, error) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if !selector.empty() {
+		return s.testVpnGateSingleNode(ctx, selector)
 	}
 	status, err := s.GetVpnGatePool()
 	if err != nil {

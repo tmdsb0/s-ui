@@ -100,6 +100,11 @@ func (a *APIHandler) postHandler(c *gin.Context) {
 		a.testVpnGateNodes(c)
 	case "setVpnGateSelection":
 		a.setVpnGateSelection(c)
+	case "startVpnGateProbe":
+		// POST: it dials out through temporary tunnels, like testVpnGate.
+		a.startVpnGateProbe(c)
+	case "cancelVpnGateProbe":
+		a.cancelVpnGateProbe(c)
 	case "scanWarpEndpoints":
 		// POST: it dials out through temporary tunnels, like testFreeNode.
 		a.scanWarpEndpoints(c)
@@ -164,6 +169,8 @@ func (a *APIHandler) getHandler(c *gin.Context) {
 		a.getClientExits(c)
 	case "getVpnGatePool":
 		a.getVpnGatePool(c)
+	case "getVpnGateProbe":
+		a.getVpnGateProbe(c)
 	case "checkOutbound":
 		// SameOrigin passes this because it is a GET, yet it is no read: the
 		// server connects to the address given in the query. Unchecked, any
@@ -258,10 +265,19 @@ func (a *APIHandler) refreshVpnGate(c *gin.Context) {
 	jsonObj(c, status, err)
 }
 
+// parseFormBool reads a boolean form field: only "true" and "1" are
+// true, so the frontend's "false" (and anything else) is false.
+func parseFormBool(value string) bool {
+	return value == "true" || value == "1"
+}
+
 // setVpnGateConfig stores the pool configuration and refreshes right away so
 // the new selection (or the block group a disable leaves behind) takes
 // effect without waiting for the scheduled refresh. Form fields: enabled,
-// countries (comma-separated codes, empty for all), limit, refresh_hours.
+// countries (comma-separated codes, empty for all), limit, refresh_hours,
+// probe_interval_minutes (0 = scheduled probing off), auto_failover.
+// Fields absent from the form keep their stored values, so an older
+// frontend sending only the original fields changes nothing else.
 func (a *APIHandler) setVpnGateConfig(c *gin.Context) {
 	svc := &service.VpnGateService{}
 	cfg, err := svc.GetVpnGateConfig()
@@ -270,7 +286,7 @@ func (a *APIHandler) setVpnGateConfig(c *gin.Context) {
 		return
 	}
 	if value, present := c.GetPostForm("enabled"); present {
-		cfg.Enabled = value == "true" || value == "1"
+		cfg.Enabled = parseFormBool(value)
 	}
 	if value, present := c.GetPostForm("countries"); present {
 		cfg.Countries = nil
@@ -296,6 +312,17 @@ func (a *APIHandler) setVpnGateConfig(c *gin.Context) {
 		}
 		cfg.RefreshHours = hours
 	}
+	if value, present := c.GetPostForm("probe_interval_minutes"); present {
+		minutes, convErr := strconv.Atoi(value)
+		if convErr != nil {
+			jsonObj(c, nil, common.NewError("probe_interval_minutes must be a number"))
+			return
+		}
+		cfg.ProbeIntervalMinutes = minutes
+	}
+	if value, present := c.GetPostForm("auto_failover"); present {
+		cfg.AutoFailover = parseFormBool(value)
+	}
 	if _, err := svc.SetVpnGateConfig(*cfg); err != nil {
 		jsonObj(c, nil, err)
 		return
@@ -311,8 +338,17 @@ func (a *APIHandler) testVpnGate(c *gin.Context) {
 	jsonObj(c, test, err)
 }
 
+// testVpnGateNodes tests every selected node, or the one node the
+// form names (node_id/tag/hostname/ip, the pool row's identity) when
+// any of those fields is present -- the row button's real dial.
 func (a *APIHandler) testVpnGateNodes(c *gin.Context) {
-	results, err := (&service.VpnGateService{}).TestVpnGateNodes(c.Request.Context())
+	selector := service.VpnGateNodeSelector{
+		NodeID:   c.PostForm("node_id"),
+		Tag:      c.PostForm("tag"),
+		Hostname: c.PostForm("hostname"),
+		IP:       c.PostForm("ip"),
+	}
+	results, err := (&service.VpnGateService{}).TestVpnGateNodes(c.Request.Context(), selector)
 	jsonObj(c, results, err)
 }
 
@@ -321,6 +357,40 @@ func (a *APIHandler) testVpnGateNodes(c *gin.Context) {
 // the ranked auto group (mode=auto).
 func (a *APIHandler) setVpnGateSelection(c *gin.Context) {
 	status, err := (&service.VpnGateService{}).SetVpnGateSelection(c.PostForm("mode"), c.PostForm("node_id"))
+	jsonObj(c, status, err)
+}
+
+// startVpnGateProbe starts a batch probe of every node in the selected
+// countries (capped whole-pool sweep when none is selected) in the
+// background and returns its status; getVpnGateProbe polls progress and
+// cancelVpnGateProbe stops the run. Results land in each node's health
+// on getVpnGatePool. All three are session-authenticated like the other
+// VPN Gate actions.
+func (a *APIHandler) startVpnGateProbe(c *gin.Context) {
+	// A countries field (comma-separated, empty for all) overrides the
+	// probe scope for this run only -- the form's selection, saved or
+	// not -- without changing the stored configuration. Absent, the
+	// saved selection is probed.
+	var countries []string
+	if value, present := c.GetPostForm("countries"); present {
+		countries = []string{}
+		for _, code := range strings.Split(value, ",") {
+			if code = strings.TrimSpace(code); code != "" {
+				countries = append(countries, code)
+			}
+		}
+	}
+	status, err := (&service.VpnGateService{}).StartVpnGateProbe(countries)
+	jsonObj(c, status, err)
+}
+
+func (a *APIHandler) getVpnGateProbe(c *gin.Context) {
+	status, err := (&service.VpnGateService{}).GetVpnGateProbe()
+	jsonObj(c, status, err)
+}
+
+func (a *APIHandler) cancelVpnGateProbe(c *gin.Context) {
+	status, err := (&service.VpnGateService{}).CancelVpnGateProbe()
 	jsonObj(c, status, err)
 }
 

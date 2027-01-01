@@ -17,8 +17,13 @@
 // fails closed -- a reject rule -- while the exit object does not exist:
 // direct/warp-free/exit-vpngate with no object behind the tag, or a
 // referenced VPN Gate node that is no longer in the pool (its endpoint is
-// removed on refresh; the mapping is kept and reported offline, never
-// silently moved to another node/IP).
+// removed on refresh; the mapping is kept and reported offline). The one
+// move that happens without the operator is same-country automatic
+// failover (service/vpngate_failover.go): a pinned node judged dead, or
+// gone from the pool, is replaced by the best usable node of the same
+// country when auto_failover is on, and the switch is recorded and
+// reported as last_switch -- never another country, never direct, and
+// with no candidate the pin stays put, fails closed, and alerts.
 //
 // A referenced pool node materialises as its own managed openvpn-client
 // endpoint (tag vpngate-user-<hash of the node id>, detour warp-free),
@@ -71,12 +76,31 @@ type ClientExits struct {
 	Options    []string          `json:"options"`
 	ExitExists map[string]bool   `json:"exit_exists"`
 	Offline    map[string]bool   `json:"offline"`
-	// Health maps every client name to its pinned exit's live health
+	// Health maps every client name to its pinned exit's health
 	// (same shape as getVpnGatePool's node health): a vpngate:<node>
-	// pin reports that node's endpoint, an exit-vpngate pin the best
-	// selected node's, an offline pin failed with the reason, and
-	// direct/warp-free/unpinned clients unknown.
+	// pin reports that node's live endpoint health, or its persisted
+	// probe-cache state while the core is stopped; an exit-vpngate
+	// pin the best selected node's; an offline pin failed with the
+	// reason; direct/warp-free/unpinned clients unknown.
 	Health map[string]VpnGateHealth `json:"health"`
+	// Current maps a vpngate:<node>-pinned client to the node it is
+	// on right now (after any automatic failover): its stable id,
+	// country, last measured exit IP, and the failover alert while
+	// the node is dead but unreplaced. Clients without a node pin
+	// have no entry.
+	Current map[string]ClientExitCurrent `json:"current"`
+	// LastSwitch maps a client to its most recent automatic
+	// same-country failover, when one has happened.
+	LastSwitch map[string]*VpnGateSwitchInfo `json:"last_switch"`
+}
+
+// ClientExitCurrent is a node pin's current node as GetClientExits
+// reports it.
+type ClientExitCurrent struct {
+	NodeID  string `json:"node_id"`
+	Country string `json:"country"`
+	ExitIP  string `json:"exit_ip"`
+	Alert   string `json:"alert,omitempty"`
 }
 
 // parseClientExitNode reads a "vpngate:<hostname>|<ip>" contract value
@@ -280,14 +304,16 @@ func (s *ClientExitService) GetClientExits() (*ClientExits, error) {
 		return nil, err
 	}
 	poolIDs := map[string]bool{}
+	poolCountries := map[string]string{}
 	var selectedTags []string
 	if db.Migrator().HasTable(&model.VpnGateNode{}) {
 		var nodes []model.VpnGateNode
-		if err := db.Select("hostname", "ip", "selected", "tag").Find(&nodes).Error; err != nil {
+		if err := db.Select("hostname", "ip", "country_short", "selected", "tag").Find(&nodes).Error; err != nil {
 			return nil, err
 		}
 		for _, node := range nodes {
 			poolIDs[vpnGateNodeID(node)] = true
+			poolCountries[vpnGateNodeID(node)] = node.CountryShort
 		}
 		for _, node := range selectedVpnGateNodes(nodes) {
 			if node.Tag != "" {
@@ -295,6 +321,12 @@ func (s *ClientExitService) GetClientExits() (*ClientExits, error) {
 			}
 		}
 	}
+	cfg, err := (&VpnGateService{}).GetVpnGateConfig()
+	if err != nil {
+		return nil, err
+	}
+	probeCache := loadVpnGateProbeCache(db)
+	now := time.Now()
 
 	result := &ClientExits{
 		Exits:      map[string]string{},
@@ -302,6 +334,8 @@ func (s *ClientExitService) GetClientExits() (*ClientExits, error) {
 		ExitExists: map[string]bool{},
 		Offline:    map[string]bool{},
 		Health:     map[string]VpnGateHealth{},
+		Current:    map[string]ClientExitCurrent{},
+		LastSwitch: lastVpnGateSwitchesByClient(db),
 	}
 	for _, client := range clients {
 		result.Exits[client.Name] = ""
@@ -315,15 +349,30 @@ func (s *ClientExitService) GetClientExits() (*ClientExits, error) {
 				result.ExitExists[client.Name] = false
 			}
 			if nodeID, isNode := parseClientExitNode(mapping.Exit); isNode {
+				country := mapping.Country
+				if poolCountry, inPool := poolCountries[nodeID]; inPool && poolCountry != "" {
+					country = poolCountry
+				}
+				current := ClientExitCurrent{
+					NodeID: nodeID, Country: country, Alert: mapping.FailoverAlert,
+				}
 				if !poolIDs[nodeID] {
 					result.Offline[client.Name] = true
+					errorText := "pinned node " + nodeID + " is no longer in the pool; exit fails closed"
+					if mapping.FailoverAlert != "" {
+						errorText = mapping.FailoverAlert
+					}
 					result.Health[client.Name] = VpnGateHealth{
-						State: VpnGateHealthFailed,
-						Error: "pinned node " + nodeID + " is no longer in the pool; exit fails closed",
+						State:    VpnGateHealthFailed,
+						Category: VpnGateTestError,
+						Error:    errorText,
 					}
 				} else {
-					result.Health[client.Name] = vpnGateHealthSnapshot(vpnGateUserEndpointTag(nodeID))
+					result.Health[client.Name] = vpnGateNodeHealth(nodeID,
+						vpnGateUserEndpointTag(nodeID), probeCache, cfg, now)
 				}
+				current.ExitIP = result.Health[client.Name].ExitIP
+				result.Current[client.Name] = current
 			} else if mapping.Exit == ExitVPNGate {
 				result.Health[client.Name] = vpnGateGroupHealth(selectedTags)
 			}
@@ -375,10 +424,18 @@ func (s *ClientExitService) SetClientExit(clientName string, exit string) (*Clie
 	if clientName == "" {
 		return nil, common.NewError("a client name is required")
 	}
+	// A running batch probe holds temporary endpoints in the core
+	// this pin change is about to restart: cancel it first, as a
+	// refresh does, so its results are not polluted by the restart.
+	cancelVpnGateProbeAndWait(10 * time.Second)
 	// Serialise against pool refresh/selection, which materialise the
 	// same per-client endpoints from the pins.
 	vpnGateRefreshMu.Lock()
-	defer vpnGateRefreshMu.Unlock()
+	vpnGateRefreshActive.Store(true)
+	defer func() {
+		vpnGateRefreshActive.Store(false)
+		vpnGateRefreshMu.Unlock()
+	}()
 
 	db := database.GetDB()
 	var count int64
@@ -388,6 +445,9 @@ func (s *ClientExitService) SetClientExit(clientName string, exit string) (*Clie
 	if count == 0 {
 		return nil, common.NewErrorf("client [%s] does not exist", clientName)
 	}
+	// country is recorded with a node pin so same-country failover
+	// can still choose a replacement after the node leaves the pool.
+	country := ""
 	if exit != "" {
 		switch exit {
 		case ExitDirect, FreeNodeTag, ExitVPNGate:
@@ -402,10 +462,11 @@ func (s *ClientExitService) SetClientExit(clientName string, exit string) (*Clie
 			if err != nil {
 				return nil, err
 			}
+			country = stored.Country
 			if stored.Exit != exit {
 				var nodes []model.VpnGateNode
 				if db.Migrator().HasTable(&model.VpnGateNode{}) {
-					if err := db.Select("hostname", "ip").Find(&nodes).Error; err != nil {
+					if err := db.Select("hostname", "ip", "country_short").Find(&nodes).Error; err != nil {
 						return nil, err
 					}
 				}
@@ -413,6 +474,7 @@ func (s *ClientExitService) SetClientExit(clientName string, exit string) (*Clie
 				for _, node := range nodes {
 					if vpnGateNodeID(node) == nodeID {
 						inPool = true
+						country = node.CountryShort
 						break
 					}
 				}
@@ -429,7 +491,12 @@ func (s *ClientExitService) SetClientExit(clientName string, exit string) (*Clie
 				return err
 			}
 		} else {
-			mapping := model.ClientExit{ClientName: clientName, Exit: exit, UpdatedAt: time.Now().Unix()}
+			// The operator just chose: record the node's country for
+			// same-country failover and clear any dead-pin alert.
+			mapping := model.ClientExit{
+				ClientName: clientName, Exit: exit, Country: country,
+				UpdatedAt: time.Now().Unix(),
+			}
 			var stored model.ClientExit
 			err := tx.Where("client_name = ?", clientName).First(&stored).Error
 			if err == gorm.ErrRecordNotFound {
@@ -439,7 +506,10 @@ func (s *ClientExitService) SetClientExit(clientName string, exit string) (*Clie
 			} else if err != nil {
 				return err
 			} else if err := tx.Model(model.ClientExit{}).Where("id = ?", stored.Id).
-				Updates(map[string]any{"exit": exit, "updated_at": mapping.UpdatedAt}).Error; err != nil {
+				Updates(map[string]any{
+					"exit": exit, "country": country, "failover_alert": "",
+					"updated_at": mapping.UpdatedAt,
+				}).Error; err != nil {
 				return err
 			}
 		}
@@ -454,7 +524,11 @@ func (s *ClientExitService) SetClientExit(clientName string, exit string) (*Clie
 	if s.inMaintenance() || corePtr == nil || !corePtr.IsRunning() {
 		return s.GetClientExits()
 	}
-	if err := s.RestartCore(); err != nil {
+	vpnGateRestartGeneration.Add(1)
+	vpnGateRestarting.Store(true)
+	restartErr := s.RestartCore()
+	vpnGateRestarting.Store(false)
+	if err := restartErr; err != nil {
 		logger.Warning("client exit: restart after pinning ", clientName, " to ", exit, ": ", err)
 		exits, exitsErr := s.GetClientExits()
 		if exitsErr != nil {
@@ -569,6 +643,14 @@ func deleteClientExits(tx *gorm.DB, names []string) (bool, error) {
 	}
 	if err := tx.Where("client_name in ?", names).Delete(model.ClientExit{}).Error; err != nil {
 		return false, err
+	}
+	// The failover history goes with the pin: a name reused by a
+	// different employee must not inherit the previous one's switches.
+	if tx.Migrator().HasTable(&model.VpnGateExitSwitch{}) {
+		if err := tx.Where("scope = ? AND client_name in ?", "client", names).
+			Delete(model.VpnGateExitSwitch{}).Error; err != nil {
+			return false, err
+		}
 	}
 	return hadNodePin, nil
 }

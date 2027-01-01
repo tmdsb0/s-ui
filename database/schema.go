@@ -43,8 +43,12 @@ func schema() []table {
 		{"inbound_exits", &model.InboundExit{}, copyRows[model.InboundExit]},
 		{"client_exits", &model.ClientExit{}, copyRows[model.ClientExit]},
 		// The VPN Gate pool is a refreshable cache of a public list, config
-		// text included; a backup has no use for it.
+		// text included; a backup has no use for it. Probe states are the
+		// same kind of cache (rebuilt by the next probe run), while the
+		// failover history is operator-visible record and is backed up.
 		{"vpn_gate_nodes", &model.VpnGateNode{}, nil},
+		{"vpn_gate_probe_states", &model.VpnGateProbeState{}, nil},
+		{"vpn_gate_exit_switches", &model.VpnGateExitSwitch{}, copyRows[model.VpnGateExitSwitch]},
 		{"sessions", &model.Session{}, nil},
 	}
 }
