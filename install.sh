@@ -498,14 +498,31 @@ config_after_install() {
             echo -e "${red}$(t creds_failed)${plain}"
             exit 1
         fi
-        echo -e "$(t fresh_random)"
-        echo -e "###############################################"
-        echo -e "${green}username:${usernameTemp}${plain}"
-        echo -e "${green}password:${passwordTemp}${plain}"
-        echo -e "###############################################"
-        echo -e "${red}$(t forgot_info)${plain}"
+        # Remember the pair so install_s-ui can repeat it as the very last
+        # thing on screen. Printed only here, it scrolls away under the
+        # service-start output, the panel URI and `s-ui help`, and the
+        # journal never holds the password, so an operator who misses this
+        # block is locked out until a manual reset.
+        initial_username="${usernameTemp}"
+        initial_password="${passwordTemp}"
+        print_initial_credentials
     fi
     unset SUI_ADMIN_USERNAME SUI_ADMIN_PASSWORD
+}
+
+# print_initial_credentials shows the generated fresh-install login, if any.
+# Called once when the credentials are set (so they are in the scrollback
+# even if a later install step fails) and again at the end of install_s-ui,
+# after `s-ui help`, so they are what the operator sees when the installer
+# finishes. No-op on upgrades and when the operator chose their own login.
+print_initial_credentials() {
+    [[ -n "${initial_username:-}" && -n "${initial_password:-}" ]] || return 0
+    echo -e "$(t fresh_random)"
+    echo -e "###############################################"
+    echo -e "${green}username:${initial_username}${plain}"
+    echo -e "${green}password:${initial_password}${plain}"
+    echo -e "###############################################"
+    echo -e "${red}$(t forgot_info)${plain}"
 }
 
 prepare_services() {
@@ -699,6 +716,9 @@ install_s-ui() {
     echo -e "${plain}"
     echo -e ""
     s-ui help
+    # Last thing on screen: the generated login, repeated so it is not
+    # buried under the help text above.
+    print_initial_credentials
 }
 
 echo -e "${green}$(t executing)${plain}"
