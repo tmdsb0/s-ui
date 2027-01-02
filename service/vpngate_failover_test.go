@@ -93,10 +93,10 @@ func TestVpnGateFailoverCandidateChoice(t *testing.T) {
 	}
 }
 
-// Death needs three consecutive failures: two change nothing, the
-// third (through the monitor's check) moves the pin, records the
+// Death needs two consecutive failures: one changes nothing, the
+// second (through the monitor check) moves the pin, records the
 // switch, and the exit never moves back when the old node recovers.
-func TestVpnGateClientFailoverAfterThreeFailures(t *testing.T) {
+func TestVpnGateClientFailoverAfterTwoFailures(t *testing.T) {
 	tag := pinClientToDead(t, true)
 	seedProbeCache(t, failoverCandidate.id(), "JP", VpnGateTestOK, 100, time.Minute)
 	seedProbeCache(t, failoverOtherJP.id(), "JP", VpnGateTestOK, 300, time.Minute)
@@ -107,16 +107,17 @@ func TestVpnGateClientFailoverAfterThreeFailures(t *testing.T) {
 	probe.exit[tag] = core.ExitIPResult{Error: "dial tcp: i/o timeout"}
 	useFakeVpnGateProbe(t, probe)
 
-	killByEgressFailures(tag, 2)
+	killByEgressFailures(tag, 1)
 	if vpnGateAttemptFailover(tag, "egress failing") {
-		t.Fatal("failover after only two failures")
+		t.Fatal("failover after only one failure")
 	}
 	if got := clientMapping(t, "alice").Exit; got != ClientExitNodePrefix+failoverDead.id() {
 		t.Fatalf("pin moved early: %s", got)
 	}
 
-	// Third failure through the monitor check (last_check aged past
-	// the re-probe throttle).
+	// Second failure through the monitor check: an assigned exit
+	// is probed every tick, so no throttle aging is needed, but
+	// age last_check anyway to keep the step explicit.
 	entry := vpnGateHealthEntryFor(tag)
 	vpnGateHealthMu.Lock()
 	entry.health.LastCheck = time.Now().Add(-time.Minute).UTC().Format(time.RFC3339)

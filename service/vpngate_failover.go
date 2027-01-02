@@ -7,7 +7,7 @@ package service
 // died or left the pool: the employee's exit IP was stable, but a dead
 // volunteer server meant no exit at all until the operator noticed
 // and re-picked. Now, when the health monitor judges the pinned node
-// dead -- three consecutive failed observations, or terminally failed
+// dead -- two consecutive failed observations, or terminally failed
 // again after a rebuild, so one transient AUTH_FAILED from a full
 // server does not move anyone -- the pin moves to the lowest-latency
 // node of the same country that the batch probe cache measured usable
@@ -191,18 +191,22 @@ func vpnGateFailoverScopes(db *gorm.DB, tag string) (clients []string, manual bo
 
 const (
 	// vpnGateDeathFailures is the consecutive-failure count that
-	// judges a pinned node dead.
-	vpnGateDeathFailures = 3
+	// judges a pinned node dead. Assigned exits are probed every
+	// monitor tick (10s), so two consecutive failures -- never one,
+	// a single probe can lose to network jitter -- judge death in
+	// about twenty seconds instead of minutes.
+	vpnGateDeathFailures = 2
 	// vpnGateFailoverCooldown spaces attempts for a node that stays
-	// dead: a candidate may appear in the cache meanwhile (the next
-	// probe run), and the alert must not be rewritten every tick.
-	vpnGateFailoverCooldown = time.Minute
+	// dead: a candidate (or a warmed standby) may appear meanwhile,
+	// and the alert must not be rewritten every tick.
+	vpnGateFailoverCooldown = 15 * time.Second
 	// vpnGateFailoverMinInterval is the shortest gap between two
-	// switches of the same pin: a node switched to gets at least
-	// its connecting-timeout grace before it can be replaced, so
-	// a run of dead volunteer servers cannot chain-switch an
-	// employee through the pool every few seconds.
-	vpnGateFailoverMinInterval = vpnGateConnectingTimeout
+	// switches of the same pin, so a run of dead volunteer servers
+	// cannot chain-switch an employee through the pool every few
+	// seconds. It matches the standby connecting judgement: a node
+	// switched to gets that long to come up before it can be
+	// replaced again.
+	vpnGateFailoverMinInterval = vpnGateConnectingTimeoutStandby
 )
 
 // vpnGateSwitchTooSoon reports whether this pin already switched
@@ -248,7 +252,7 @@ func vpnGateDeadReason(tag string) string {
 	vpnGateHealthMu.Unlock()
 	if connectingDead {
 		return "connecting timeout: tunnel never came up within " +
-			vpnGateConnectingTimeout.String()
+			vpnGateConnectingTimeoutFor(tag).String()
 	}
 	if reason := vpnGateHealthSnapshot(tag).Error; reason != "" {
 		return reason
@@ -406,9 +410,29 @@ func vpnGateFailoverSweepLocked() bool {
 // failed. No candidate is a normal outcome, not an error: the pin
 // fails closed with its alert.
 func pickVpnGateFailoverCandidate(db *gorm.DB, country, fromNodeID string, exclude map[string]bool, cfg *VpnGateConfig, now time.Time) (model.VpnGateNode, bool) {
+	return pickVpnGateFailoverCandidateMode(db, country, fromNodeID, exclude, cfg, now, true)
+}
+
+// pickVpnGateFailoverCandidateMode is pickVpnGateFailoverCandidate
+// with the standby preference switchable: warming a standby must
+// not pick the standby itself.
+func pickVpnGateFailoverCandidateMode(db *gorm.DB, country, fromNodeID string, exclude map[string]bool, cfg *VpnGateConfig, now time.Time, preferStandby bool) (model.VpnGateNode, bool) {
 	var nodes []model.VpnGateNode
 	if err := db.Find(&nodes).Error; err != nil {
 		return model.VpnGateNode{}, false
+	}
+	if preferStandby {
+		// The warmed standby was measured usable seconds ago
+		// through a live tunnel; it beats any cache reading.
+		if standbyID, ok := vpnGateStandbyNode(country); ok &&
+			standbyID != fromNodeID && !exclude[standbyID] {
+			for _, node := range nodes {
+				if vpnGateNodeID(node) == standbyID &&
+					strings.EqualFold(node.CountryShort, country) {
+					return node, true
+				}
+			}
+		}
 	}
 	cache := loadVpnGateProbeCache(db)
 	var endpoints []model.Endpoint
@@ -566,6 +590,7 @@ func switchClientVpnGateNodeLocked(clientName, reason string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	vpnGateStandbyConsumed(toNodeID)
 	resetVpnGateHealthForSwitch(vpnGateUserEndpointTag(toNodeID))
 	MarkUpdated()
 	logger.Info("vpngate failover: client ", clientName, " ", fromNodeID, " -> ", toNodeID,
@@ -630,6 +655,7 @@ func switchManualVpnGateNodeLocked(reason string) (bool, error) {
 		logger.Warning("vpngate failover: record manual switch: ", err)
 	}
 	setVpnGateSelectionAlert("")
+	vpnGateStandbyConsumed(toNodeID)
 	// The manual tag (vpngate-<cc>-1) is reused for the new node:
 	// clear the dead node's health/death state behind it and arm
 	// the new node's connecting grace.

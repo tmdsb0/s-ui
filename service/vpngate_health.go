@@ -124,6 +124,16 @@ const (
 	// A freshly bound/restarted/switched-to node gets the same
 	// 120s as its grace period before it can be judged dead.
 	vpnGateConnectingTimeout = 120 * time.Second
+	// vpnGateConnectingTimeoutStandby is the connecting judgement
+	// when a warmed standby for the pin's country is ready: the
+	// replacement is already proven, so a stuck tunnel is judged
+	// dead in about thirty seconds instead of the full grace.
+	vpnGateConnectingTimeoutStandby = 30 * time.Second
+	// vpnGateFastProbeTimeout bounds the assigned-exit exit-IP
+	// probe: pinned exits are probed every monitor tick, and a
+	// probe that cannot answer in this long through a live tunnel
+	// is a failure observation (two in a row judge death).
+	vpnGateFastProbeTimeout  = 8 * time.Second
 	vpnGateConnectingRebuild = 5 * time.Minute
 	vpnGateProbeFailRebuild  = 3
 )
@@ -164,7 +174,7 @@ type vpnGateHealthEntry struct {
 	probing         bool
 	// Death tracking for same-country failover
 	// (service/vpngate_failover.go): a pinned node is judged dead
-	// after three consecutive failed observations, or when it fails
+	// after two consecutive failed observations, or when it fails
 	// terminally again after a rebuild -- one transient AUTH_FAILED
 	// from a full volunteer server must not move an employee's exit.
 	// A passed exit-IP probe resets all of it; the original node
@@ -214,15 +224,18 @@ func vpnGateHealthSnapshot(tag string) VpnGateHealth {
 		return unknown
 	}
 	vpnGateHealthMu.Lock()
-	defer vpnGateHealthMu.Unlock()
 	entry := vpnGateHealthByTag[tag]
 	if entry == nil {
+		vpnGateHealthMu.Unlock()
 		return unknown
 	}
 	health := entry.health
-	if !entry.connectingSince.IsZero() {
-		health.ConnectingSince = entry.connectingSince.Unix()
-		health.FailoverDeadline = entry.connectingSince.Add(vpnGateConnectingTimeout).Unix()
+	connectingSince := entry.connectingSince
+	vpnGateHealthMu.Unlock()
+	if !connectingSince.IsZero() {
+		health.ConnectingSince = connectingSince.Unix()
+		health.FailoverDeadline = connectingSince.
+			Add(vpnGateConnectingTimeoutFor(tag)).Unix()
 	}
 	return health
 }
@@ -293,6 +306,27 @@ func recordVpnGateProbeOpts(tag string, exit core.ExitIPResult, opts vpnGateReco
 	vpnGateHealthMu.Lock()
 	entry.health.LastCheck = time.Now().UTC().Format(time.RFC3339)
 	entry.health.Stale = false
+	if exit.OK && opts.countDeath && entry.health.ExitIP != "" &&
+		entry.health.ExitIP != exit.IP {
+		// The tunnel answers but from a different exit IP than
+		// the one this pin was measured on: the employee's exit
+		// identity moved under them, which is a failure
+		// observation towards death (two in a row switch to a
+		// same-country node), not a pass. The recorded IP stays
+		// until a probe confirms it again or the pin switches.
+		entry.health.State = VpnGateHealthFailed
+		entry.health.Category = VpnGateTestError
+		entry.health.LatencyMs = 0
+		entry.health.Error = "出口 IP 已变化"
+		entry.consecFailures++
+		category := entry.health.Category
+		vpnGateHealthMu.Unlock()
+		if opts.writeCache {
+			recordVpnGateProbeCacheForTagCounted(tag, category, "",
+				0, "出口 IP 已变化", opts.countCacheFailure)
+		}
+		return
+	}
 	if exit.OK {
 		entry.health.State = VpnGateHealthReady
 		entry.health.Category = VpnGateTestOK
@@ -539,12 +573,14 @@ func vpnGateHealthLoop() {
 	// before the panel (re)started instead of waiting a full interval.
 	vpnGateHealthTick(context.Background())
 	vpnGateProbeScheduleTick(time.Now())
+	maintainVpnGateStandbys()
 	for {
 		select {
 		case <-vpnGateMonitorStop:
 			return
 		case <-ticker.C:
 			vpnGateHealthTick(context.Background())
+			maintainVpnGateStandbys()
 			// The batch-probe schedule rides this loop: it reads the
 			// configured interval each tick, so a saved change applies
 			// without a restart, and it never starts while a refresh
@@ -644,9 +680,23 @@ func vpnGateHealthTick(ctx context.Context) {
 		}
 	}
 	vpnGateHealthMu.Unlock()
+	// Assigned exits are probed every tick; run the checks with
+	// bounded concurrency (staggered by completion, at most four
+	// tunnels dialling the echo service at once) so several pins
+	// do not serialise into a minute-long tick, and the probes
+	// themselves never contend enough to manufacture failures.
+	sem := make(chan struct{}, 4)
+	var wg sync.WaitGroup
 	for _, tag := range tags {
-		vpnGateCheckTag(ctx, tag)
+		wg.Add(1)
+		go func(tag string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			vpnGateCheckTag(ctx, tag)
+		}(tag)
 	}
+	wg.Wait()
 }
 
 // vpnGateCheckTag advances one node's health state machine by one step:
@@ -680,11 +730,18 @@ func vpnGateCheckTag(ctx context.Context, tag string) {
 		entry.health = VpnGateHealth{State: VpnGateHealthUnknown, LastCheck: entry.health.LastCheck}
 		vpnGateHealthMu.Unlock()
 	case status.Ready():
+		// An assigned exit (a pin behind the tag) is probed every
+		// monitor tick: two consecutive failures judge it dead in
+		// about twenty seconds and the standby takes over. Group
+		// members keep the slow cadence -- urltest routes around
+		// them and they are not anyone's exit identity.
+		pinned := false
+		if db := database.GetDB(); db != nil {
+			clients, manual, _ := vpnGateFailoverScopes(db, tag)
+			pinned = len(clients) > 0 || manual
+		}
 		vpnGateHealthMu.Lock()
-		// A ready node re-probes on the slow cadence; a failed egress
-		// re-probes at most every 30s so a dead tunnel is not dialled
-		// on every monitor tick.
-		fresh := entry.health.LastCheck != "" &&
+		fresh := !pinned && entry.health.LastCheck != "" &&
 			((entry.health.State == VpnGateHealthReady &&
 				now.Sub(parseVpnGateHealthTime(entry.health.LastCheck)) < vpnGateReprobeInterval) ||
 				(entry.health.State == VpnGateHealthFailed &&
@@ -698,7 +755,11 @@ func vpnGateCheckTag(ctx context.Context, tag string) {
 			return
 		}
 		generation := vpnGateRestartGeneration.Load()
-		exit := probe.CheckExitIPContext(ctx, tag, vpnGateProbeTimeout)
+		probeTimeout := vpnGateProbeTimeout
+		if pinned {
+			probeTimeout = vpnGateFastProbeTimeout
+		}
+		exit := probe.CheckExitIPContext(ctx, tag, probeTimeout)
 		if vpnGateRestartGeneration.Load() != generation {
 			// The core restarted under the dial: the result describes
 			// the restart, not the node. Discard it.
@@ -724,7 +785,7 @@ func vpnGateCheckTag(ctx context.Context, tag string) {
 		}
 	case status.Terminal():
 		// The supervisor stopped for good; only a rebuild revives it --
-		// or, once the node is judged dead (three consecutive failures,
+		// or, once the node is judged dead (two consecutive failures,
 		// or terminal again after a rebuild), same-country failover
 		// replaces the pinned exit and the rebuild is moot.
 		category := classifyVpnGateFailure(status.Error)
@@ -767,7 +828,7 @@ func vpnGateCheckTag(ctx context.Context, tag string) {
 		}
 		entry.terminalCounted = false
 		connectingFor := now.Sub(entry.connectingSince)
-		stuck := connectingFor >= vpnGateConnectingTimeout
+		stuck := connectingFor >= vpnGateConnectingTimeoutFor(tag)
 		if stuck {
 			// auth_retry keeps retrying silently, so this state
 			// never turns terminal on its own: past the timeout
