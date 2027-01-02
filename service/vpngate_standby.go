@@ -166,16 +166,26 @@ func vpnGateTagCountry(db *gorm.DB, tag string) string {
 	return ""
 }
 
-// vpnGateConnectingTimeoutFor is the connecting judgement for a
-// tag: short when a ready standby can take over at once, the full
-// grace otherwise.
-func vpnGateConnectingTimeoutFor(tag string) time.Duration {
+// vpnGateTagPinned reports whether a materialised tag carries a
+// pinned exit (per-client pin or manual selection) that failover
+// can move.
+func vpnGateTagPinned(tag string) bool {
 	db := database.GetDB()
 	if db == nil {
-		return vpnGateConnectingTimeout
+		return false
 	}
-	if country := vpnGateTagCountry(db, tag); country != "" &&
-		vpnGateStandbyReady(country) {
+	clients, manual, _ := vpnGateFailoverScopes(db, tag)
+	return len(clients) > 0 || manual
+}
+
+// vpnGateConnectingTimeoutFor is the connecting judgement for a
+// tag: a pinned exit is judged dead after thirty seconds of
+// connecting, standby or not -- the replacement comes from the
+// warmed standby when one is ready and from the probe cache's
+// measured-usable same-country nodes otherwise. Unpinned group
+// members keep the full grace (urltest routes around them).
+func vpnGateConnectingTimeoutFor(tag string) time.Duration {
+	if vpnGateTagPinned(tag) {
 		return vpnGateConnectingTimeoutStandby
 	}
 	return vpnGateConnectingTimeout
@@ -198,7 +208,7 @@ func vpnGateStandbyPass(ctx context.Context) {
 	probe := vpnGateCore()
 	db := database.GetDB()
 	if probe == nil || !probe.IsRunning() || db == nil ||
-		vpnGateRestarting.Load() || vpnGateProbeRunning() {
+		vpnGateRestarting.Load() {
 		return
 	}
 	cfg, err := (&VpnGateService{}).GetVpnGateConfig()

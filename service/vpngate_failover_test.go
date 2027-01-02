@@ -331,34 +331,35 @@ func TestVpnGateOfflineManualFailoverOnRefresh(t *testing.T) {
 	}
 }
 
-// While a batch probe is running, failover defers: switching would
-// restart the core under the probe's temporary endpoints. The sweep
-// after the run attempts it again.
-func TestVpnGateFailoverDefersWhileProbeRunning(t *testing.T) {
+// While a batch probe is running, failover cancels it and switches
+// now: deferring left a dead pinned exit unswitched past its
+// deadline for as long as probing ran. A cancelled run writes no
+// failure cache, so the core restart cannot record probe deaths.
+func TestVpnGateFailoverCancelsProbeAndSwitches(t *testing.T) {
 	tag := pinClientToDead(t, true)
 	seedProbeCache(t, failoverCandidate.id(), "JP", VpnGateTestOK, 100, time.Minute)
 	useFakeVpnGateProbe(t, newFakeVpnGateProbe())
 	killByEgressFailures(tag, 3)
 
+	cancelled := false
+	done := make(chan struct{})
 	vpnGateProbeMu.Lock()
 	vpnGateProbeCurrent = &vpnGateProbeRun{
 		status: VpnGateProbeStatus{Running: true, Total: 4},
-		done:   make(chan struct{}),
+		cancel: func() { cancelled = true; close(done) },
+		done:   done,
 	}
 	vpnGateProbeMu.Unlock()
-	if vpnGateAttemptFailover(tag, "egress failing") {
-		t.Fatal("failover switched while a probe run was in progress")
+	if !vpnGateAttemptFailover(tag, "egress failing") {
+		t.Fatal("failover did not switch while a probe run was in progress")
 	}
-	if got := clientMapping(t, "alice").Exit; got != ClientExitNodePrefix+failoverDead.id() {
-		t.Fatalf("pin moved during probe: %s", got)
+	if !cancelled {
+		t.Fatal("batch probe was not cancelled for the switch")
+	}
+	if got := clientMapping(t, "alice").Exit; got != ClientExitNodePrefix+failoverCandidate.id() {
+		t.Fatalf("pin after failover during probe = %s", got)
 	}
 	vpnGateProbeMu.Lock()
 	vpnGateProbeCurrent = nil
 	vpnGateProbeMu.Unlock()
-	if !vpnGateAttemptFailover(tag, "egress failing") {
-		t.Fatal("failover did not switch after the probe finished")
-	}
-	if got := clientMapping(t, "alice").Exit; got != ClientExitNodePrefix+failoverCandidate.id() {
-		t.Fatalf("pin after deferred failover = %s", got)
-	}
 }

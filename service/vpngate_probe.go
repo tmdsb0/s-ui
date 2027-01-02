@@ -321,7 +321,7 @@ func (s *VpnGateService) CancelVpnGateProbe() (*VpnGateProbeStatus, error) {
 	run := vpnGateProbeCurrent
 	running := run != nil && run.status.Running
 	vpnGateProbeMu.Unlock()
-	if running {
+	if running && run.cancel != nil {
 		run.cancel()
 	}
 	return s.GetVpnGateProbe()
@@ -339,7 +339,9 @@ func cancelVpnGateProbeAndWait(timeout time.Duration) {
 	if !running {
 		return
 	}
-	run.cancel()
+	if run.cancel != nil {
+		run.cancel()
+	}
 	select {
 	case <-run.done:
 	case <-time.After(timeout):

@@ -77,6 +77,12 @@ type VpnGateHealth struct {
 	// (ConnectingSince + vpnGateConnectingTimeout), 0 when not
 	// connecting. The UI shows the wait from these two fields.
 	FailoverDeadline int64 `json:"failover_deadline"`
+	// FailoverError is why the last failover attempt for a dead
+	// pinned node did not move it (no candidate, switch too soon,
+	// core restart failed...), empty when no attempt failed. The
+	// monitor retries on the failover cooldown; the UI shows this
+	// instead of an indefinite "waiting to switch".
+	FailoverError string `json:"failover_error,omitempty"`
 }
 
 const (
@@ -125,9 +131,12 @@ const (
 	// 120s as its grace period before it can be judged dead.
 	vpnGateConnectingTimeout = 120 * time.Second
 	// vpnGateConnectingTimeoutStandby is the connecting judgement
-	// when a warmed standby for the pin's country is ready: the
-	// replacement is already proven, so a stuck tunnel is judged
-	// dead in about thirty seconds instead of the full grace.
+	// for a pinned exit: thirty seconds, whether or not a warmed
+	// standby is ready. The standby only makes the replacement
+	// faster; making the judgement wait for it meant a standby
+	// that never warmed (batch probe running, candidate churn)
+	// silently restored the full 120s wait. A usable same-country
+	// node from the probe cache is replacement enough.
 	vpnGateConnectingTimeoutStandby = 30 * time.Second
 	// vpnGateFastProbeTimeout bounds the assigned-exit exit-IP
 	// probe: pinned exits are probed every monitor tick, and a
@@ -186,6 +195,7 @@ type vpnGateHealthEntry struct {
 	rebuiltSinceReady    bool
 	terminalAfterRebuild bool
 	nextFailoverAttempt  time.Time
+	failoverError        string
 }
 
 // vpnGateRestarting / vpnGateRestartGeneration mark a core restart the
@@ -231,11 +241,18 @@ func vpnGateHealthSnapshot(tag string) VpnGateHealth {
 	}
 	health := entry.health
 	connectingSince := entry.connectingSince
+	health.FailoverError = entry.failoverError
 	vpnGateHealthMu.Unlock()
 	if !connectingSince.IsZero() {
 		health.ConnectingSince = connectingSince.Unix()
-		health.FailoverDeadline = connectingSince.
-			Add(vpnGateConnectingTimeoutFor(tag)).Unix()
+		// Only a pinned exit has a failover deadline to promise:
+		// an auto-group member is routed around by urltest, and
+		// showing it a switch deadline nobody will honour is how
+		// a row sits at "waiting to switch" forever.
+		if vpnGateTagPinned(tag) {
+			health.FailoverDeadline = connectingSince.
+				Add(vpnGateConnectingTimeoutFor(tag)).Unix()
+		}
 	}
 	return health
 }
@@ -265,6 +282,7 @@ func resetVpnGateHealthForSwitch(tag string) {
 	entry.rebuiltSinceReady = false
 	entry.terminalAfterRebuild = false
 	entry.nextFailoverAttempt = time.Time{}
+	entry.failoverError = ""
 }
 
 func vpnGateHealthEntryFor(tag string) *vpnGateHealthEntry {
@@ -855,6 +873,7 @@ func vpnGateCheckTag(ctx context.Context, tag string) {
 		}
 		entry.health.ExitIP = ""
 		entry.health.LatencyMs = 0
+		entry.health.LastCheck = now.UTC().Format(time.RFC3339)
 		due := connectingFor >= vpnGateConnectingRebuild && !now.Before(entry.nextRebuild)
 		vpnGateHealthMu.Unlock()
 		if stuck {

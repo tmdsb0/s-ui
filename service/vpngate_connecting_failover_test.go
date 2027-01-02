@@ -42,9 +42,9 @@ func TestVpnGateConnectingTimeoutSwitchesSameCountry(t *testing.T) {
 	useFakeVpnGateProbe(t, probe)
 	ctx := context.Background()
 
-	// Grace: 119s connecting is not dead, and the API health carries
+	// Grace: 29s connecting is not dead, and the API health carries
 	// connecting_since / failover_deadline for the wait display.
-	since := time.Now().Add(-119 * time.Second)
+	since := time.Now().Add(-29 * time.Second)
 	setConnectingSince(tag, since)
 	vpnGateCheckTag(ctx, tag)
 	if got := clientMapping(t, "alice").Exit; got != ClientExitNodePrefix+failoverDead.id() {
@@ -57,9 +57,9 @@ func TestVpnGateConnectingTimeoutSwitchesSameCountry(t *testing.T) {
 	health := exits.Health["alice"]
 	if health.State != VpnGateHealthConnecting ||
 		health.ConnectingSince != since.Unix() ||
-		health.FailoverDeadline != since.Add(vpnGateConnectingTimeout).Unix() {
+		health.FailoverDeadline != since.Add(vpnGateConnectingTimeoutStandby).Unix() {
 		t.Fatalf("connecting health = %+v, want since=%d deadline=%d",
-			health, since.Unix(), since.Add(vpnGateConnectingTimeout).Unix())
+			health, since.Unix(), since.Add(vpnGateConnectingTimeoutStandby).Unix())
 	}
 	pool, err := (&VpnGateService{}).GetVpnGatePool()
 	if err != nil {
@@ -71,7 +71,7 @@ func TestVpnGateConnectingTimeoutSwitchesSameCountry(t *testing.T) {
 		t.Fatalf("pool JSON lacks connecting fields: %s", raw)
 	}
 
-	// Past 120s: judged dead and switched to the lowest-latency
+	// Past 30s: judged dead and switched to the lowest-latency
 	// usable JP node (never the faster KR one), before any rebuild.
 	setConnectingSince(tag, time.Now().Add(-121*time.Second))
 	vpnGateCheckTag(ctx, tag)
@@ -93,7 +93,7 @@ func TestVpnGateConnectingTimeoutSwitchesSameCountry(t *testing.T) {
 	}
 
 	// The new node gets its own grace: connecting now, deadline
-	// ~120s out, and an immediate re-check does not chain-switch.
+	// ~30s out, and an immediate re-check does not chain-switch.
 	newTag := vpnGateUserEndpointTag(failoverCandidate.id())
 	probe.status[newTag] = connectingStatus()
 	vpnGateCheckTag(ctx, newTag)
@@ -101,7 +101,7 @@ func TestVpnGateConnectingTimeoutSwitchesSameCountry(t *testing.T) {
 	now := time.Now().Unix()
 	if health.State != VpnGateHealthConnecting ||
 		health.ConnectingSince < now-5 || health.ConnectingSince > now ||
-		health.FailoverDeadline-health.ConnectingSince != 120 {
+		health.FailoverDeadline-health.ConnectingSince != 30 {
 		t.Fatalf("new node health = %+v", health)
 	}
 	if got := clientMapping(t, "alice").Exit; got != ClientExitNodePrefix+failoverCandidate.id() {
@@ -167,7 +167,7 @@ func TestVpnGateConnectingTimeoutNoCandidateFailsClosed(t *testing.T) {
 	if health.State != VpnGateHealthFailed || health.Category != VpnGateTestTimeout ||
 		health.Error != "连接超时" ||
 		health.ConnectingSince != since.Unix() ||
-		health.FailoverDeadline != since.Add(vpnGateConnectingTimeout).Unix() {
+		health.FailoverDeadline != since.Add(vpnGateConnectingTimeoutStandby).Unix() {
 		t.Fatalf("health = %+v", health)
 	}
 	if exits.LastSwitch["alice"] != nil {
@@ -195,7 +195,7 @@ func TestVpnGateManualConnectingTimeoutSwitches(t *testing.T) {
 	useFakeVpnGateProbe(t, probe)
 
 	// Inside grace: no move.
-	setConnectingSince("vpngate-jp-1", time.Now().Add(-60*time.Second))
+	setConnectingSince("vpngate-jp-1", time.Now().Add(-20*time.Second))
 	vpnGateCheckTag(context.Background(), "vpngate-jp-1")
 	pool, err := svc.GetVpnGatePool()
 	if err != nil {
@@ -222,7 +222,7 @@ func TestVpnGateManualConnectingTimeoutSwitches(t *testing.T) {
 	}
 	health := vpnGateHealthSnapshot("vpngate-jp-1")
 	if health.State != VpnGateHealthConnecting || health.ConnectingSince == 0 ||
-		health.FailoverDeadline-health.ConnectingSince != 120 {
+		health.FailoverDeadline-health.ConnectingSince != 30 {
 		t.Fatalf("new manual node health = %+v", health)
 	}
 }

@@ -168,19 +168,35 @@ func vpnGateFailoverScopes(db *gorm.DB, tag string) (clients []string, manual bo
 		return clients, false, nodeID
 	}
 	if vpnGateManagedEndpoint(endpoint) {
-		sel, err := getVpnGateSelection(db)
-		if err != nil || !sel.Manual {
-			return nil, false, ""
-		}
-		// The group tag must be the manual pick's own endpoint, not
-		// a leftover member of an earlier auto selection.
+		// A group tag (vpngate-<cc>-<n>) is also how a per-client
+		// pinned node shows in the pool when it ranks into the
+		// auto group: the pin behind it must resolve here, or its
+		// connecting deadline promises a switch nobody attempts.
 		var nodes []model.VpnGateNode
-		if db.Migrator().HasTable(&model.VpnGateNode{}) &&
+		hasNodes := db.Migrator().HasTable(&model.VpnGateNode{})
+		if hasNodes &&
 			db.Select("hostname", "ip", "tag").Find(&nodes).Error == nil {
 			for _, node := range nodes {
-				if node.Tag == tag && vpnGateNodeID(node) == sel.NodeID {
-					return nil, true, sel.NodeID
+				if node.Tag != tag {
+					continue
 				}
+				nodeID = vpnGateNodeID(node)
+				hasExits := db.Migrator().HasTable(&model.ClientExit{})
+				if hasExits {
+					var mappings []model.ClientExit
+					err := db.Where("exit = ?", ClientExitNodePrefix+nodeID).
+						Order("client_name").Find(&mappings).Error
+					if err == nil {
+						for _, mapping := range mappings {
+							clients = append(clients, mapping.ClientName)
+						}
+					}
+				}
+				if sel, err := getVpnGateSelection(db); err == nil &&
+					sel.Manual && sel.NodeID == nodeID {
+					manual = true
+				}
+				return clients, manual, nodeID
 			}
 		}
 	}
@@ -274,9 +290,11 @@ func vpnGateAttemptFailover(tag, reason string) bool {
 	if vpnGateProbeRunning() {
 		// Switching restarts the core, which would kill the batch
 		// probe's temporary endpoints and record their deaths as
-		// node failures. The sweep at the end of the probe run
-		// attempts this again with the fresh cache.
-		return false
+		// node failures -- so cancel the batch (a cancelled run
+		// writes no failure cache) and switch now. Waiting for
+		// the batch to finish left a dead pinned exit unswitched
+		// for as long as probing ran, past its deadline.
+		cancelVpnGateProbeAndWait(10 * time.Second)
 	}
 	if !vpnGateRefreshMu.TryLock() {
 		return false // refresh/selection in progress; next tick retries
@@ -332,6 +350,11 @@ func vpnGateAttemptFailoverLocked(tag, reason string, restart bool) bool {
 		return false
 	}
 
+	setEntryFailoverError := func(msg string) {
+		vpnGateHealthMu.Lock()
+		entry.failoverError = msg
+		vpnGateHealthMu.Unlock()
+	}
 	switched, remaining := 0, 0
 	for _, client := range clients {
 		if ok, err := switchClientVpnGateNodeLocked(client, deadReason); ok {
@@ -357,8 +380,17 @@ func vpnGateAttemptFailoverLocked(tag, reason string, restart bool) bool {
 			}
 		}
 	}
+	if remaining > 0 {
+		// The per-pin alert carries the detail; the health row
+		// shows why it is still waiting and that retries continue
+		// on the cooldown instead of an indefinite wait.
+		setEntryFailoverError("自动换同国节点未成功，正在重试（见出口告警）")
+	} else if switched > 0 {
+		setEntryFailoverError("")
+	}
 	if switched > 0 && restart {
 		if err := restartAfterVpnGateFailover(); err != nil {
+			setEntryFailoverError("已换同国节点但核心重启失败，正在重试: " + err.Error())
 			logger.Warning("vpngate failover: core restart after switch: ", err)
 			alert := "switched to a same-country node but core restart failed: " + err.Error()
 			for _, client := range clients {

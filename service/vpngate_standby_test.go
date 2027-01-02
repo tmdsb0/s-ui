@@ -101,15 +101,16 @@ func TestVpnGateStandbyWarmAndPreferred(t *testing.T) {
 		t.Fatalf("candidate = %v/%v, want standby %s",
 			vpnGateNodeID(got), ok, failoverCandidate.id())
 	}
-	// Consumed by a switch: registry clears for replenishment and
-	// the connecting judgement returns to the full grace.
+	// Consumed by a switch: registry clears for replenishment.
+	// The connecting judgement stays short without a standby: the
+	// standby accelerates replacement, it is not its precondition.
 	vpnGateStandbyConsumed(failoverCandidate.id())
 	if vpnGateStandbyReady("JP") {
 		t.Fatal("standby still ready after consumption")
 	}
-	if got := vpnGateConnectingTimeoutFor(tag); got != vpnGateConnectingTimeout {
+	if got := vpnGateConnectingTimeoutFor(tag); got != vpnGateConnectingTimeoutStandby {
 		t.Fatalf("connecting timeout without standby = %v, want %v",
-			got, vpnGateConnectingTimeout)
+			got, vpnGateConnectingTimeoutStandby)
 	}
 }
 
